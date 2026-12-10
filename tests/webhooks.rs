@@ -1,0 +1,326 @@
+//! The webhook route: verified, stored once by event id, queued, processed once, and turned into
+//! Laravel events, with retries that are safe.
+
+mod common;
+
+use common::{User, WEBHOOK_SECRET, cluster, fixture, times_processed};
+use laravel::db::{self, col};
+use laravel::event;
+use laravel::model::create;
+use laravel::queue;
+use laravel::testing::prelude::*;
+use laravel_workos::{
+    FakeUser, ProcessWebhook, UserCreated, UserDeleted, UserUpdated, WebhookReceived,
+};
+use serde_json::json;
+
+async fn stored(
+    cluster: &common::Cluster,
+) -> Vec<(String, Option<laravel::time::Timestamp>, Option<String>)> {
+    cluster
+        .run(async || {
+            db::table("workos_webhook_events")
+                .select(["id", "processed_at", "last_error"])
+                .order_by("id")
+                .get()
+                .await
+                .unwrap()
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_is_stored_once_processed_once_and_dispatched_as_its_event() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    let events = cluster
+        .run(async || event::fake().only::<UserCreated>())
+        .await;
+
+    let created = fixture("user.created");
+    let delivery = workos
+        .webhook("user.created", created["data"].clone())
+        .id("event_01");
+    delivery
+        .clone()
+        .send(cluster.app())
+        .await
+        .assert_ok()
+        .assert_json_path("received", true);
+    // WorkOS retries a delivery it didn't see answered; the event isn't processed again.
+    delivery.send(cluster.app()).await.assert_ok();
+
+    events.assert_dispatched_times::<UserCreated>(1);
+    events.assert_dispatched_where::<UserCreated>(|event| {
+        event.event_id == "event_01"
+            && event.user.email == "todd@example.com"
+            && event.user_id.is_none()
+    });
+    assert_eq!(
+        cluster
+            .run(async || times_processed("event_01").await)
+            .await,
+        1
+    );
+    let rows = stored(&cluster).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].1.is_some(), "the event is marked processed");
+
+    // A job run again, as a retry would, finds it processed and does nothing.
+    cluster
+        .app()
+        .job(ProcessWebhook {
+            id: "event_01".to_owned(),
+        })
+        .await
+        .assert_succeeded();
+    assert_eq!(
+        cluster
+            .run(async || times_processed("event_01").await)
+            .await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_route_stores_the_event_and_queues_its_processing() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    let queue = cluster.run(async || queue::fake()).await;
+
+    workos
+        .webhook("user.created", FakeUser::new("user_01"))
+        .id("event_01")
+        .send(cluster.app())
+        .await
+        .assert_ok();
+
+    queue.assert_pushed_where::<ProcessWebhook>(|job| job.id == "event_01");
+    let rows = stored(&cluster).await;
+    assert_eq!((rows.len(), rows[0].1), (1, None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signatures_that_dont_verify_are_refused_and_nothing_is_stored() {
+    let cluster = cluster(1).await;
+    let user: serde_json::Value = FakeUser::new("user_01").into();
+    let body = json!({ "id": "event_01", "event": "user.created", "data": user, "created_at": "2026-12-10T12:00:00Z" })
+        .to_string();
+    let now = cluster
+        .run(async || laravel::now().timestamp().as_millisecond())
+        .await;
+    let signed = |secret: &str, at: i64| {
+        let at = at.to_string();
+        format!(
+            "t={at}, v1={}",
+            workos::compute_webhook_signature(secret, &at, &body)
+        )
+    };
+    let post = |signature: Option<String>| {
+        let mut request = cluster
+            .app()
+            .post("/workos/webhook")
+            .header("content-type", "application/json")
+            .body(body.clone());
+        if let Some(signature) = signature {
+            request = request.header("workos-signature", signature);
+        }
+        request
+    };
+
+    post(None).await.assert_status(400);
+    post(Some(signed("whsec_someone_else", now)))
+        .await
+        .assert_status(400);
+    // Older than the tolerance, three minutes: a replay of a delivery someone kept.
+    post(Some(signed(WEBHOOK_SECRET, now - 10 * 60 * 1000)))
+        .await
+        .assert_status(400);
+    post(Some("t=1, v1=abc, v2=def".to_owned()))
+        .await
+        .assert_status(400);
+    assert!(stored(&cluster).await.is_empty());
+
+    // A correct signature over a body that isn't an event is refused too.
+    let mut bad = cluster
+        .app()
+        .post("/workos/webhook")
+        .header("content-type", "application/json");
+    let at = now.to_string();
+    bad = bad
+        .header(
+            "workos-signature",
+            format!(
+                "t={at}, v1={}",
+                workos::compute_webhook_signature(WEBHOOK_SECRET, &at, "[]")
+            ),
+        )
+        .body("[]");
+    bad.await.assert_status(400);
+
+    // The right one passes.
+    post(Some(signed(WEBHOOK_SECRET, now))).await.assert_ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_events_update_the_local_user_and_a_deletion_ends_their_sessions() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    let events = cluster
+        .run(async || event::fake().only::<UserUpdated>().only::<UserDeleted>())
+        .await;
+    let signed_in = workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_01").email("dana@example.com"),
+        )
+        .await;
+    let dana = cluster
+        .run(async || {
+            User::first_where(User::workos_id.eq("user_01"))
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+
+    workos
+        .webhook(
+            "user.updated",
+            FakeUser::new("user_01")
+                .email("dana@new.example")
+                .name("Dana Scully"),
+        )
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let updated = cluster
+        .run(async || User::query().find(dana.id).await.unwrap().unwrap())
+        .await;
+    assert_eq!(
+        (updated.email.as_str(), updated.name.as_str()),
+        ("dana@new.example", "Dana Scully")
+    );
+    events.assert_dispatched_where::<UserUpdated>(|event| event.user_id == Some(dana.id));
+
+    // An update for someone who never signed in here makes nobody.
+    workos
+        .webhook("user.updated", FakeUser::new("user_02"))
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(
+        cluster
+            .run(async || User::query().count().await.unwrap())
+            .await,
+        1
+    );
+
+    workos
+        .webhook("user.deleted", FakeUser::new("user_01"))
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    events.assert_dispatched_where::<UserDeleted>(|event| event.user_id == Some(dana.id));
+    cluster
+        .app()
+        .get("/dashboard")
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_redirect_to("/login");
+    // The local user stays, for the application to delete or keep.
+    assert!(
+        cluster
+            .run(async || User::query().find(dana.id).await.unwrap())
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_event_is_webhook_received_even_those_without_a_type() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    let events = cluster
+        .run(async || event::fake().only::<WebhookReceived>())
+        .await;
+
+    workos
+        .webhook(
+            "connection.activated",
+            json!({ "object": "connection", "id": "conn_01" }),
+        )
+        .id("event_02")
+        .send(cluster.app())
+        .await
+        .assert_ok();
+
+    events.assert_dispatched_where::<WebhookReceived>(|received| {
+        received.event.id == "event_02" && received.event.event == "connection.activated"
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_keeps_the_event_with_its_error_and_a_retry_processes_it() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_01").email("a@example.com"),
+        )
+        .await;
+    let taken = cluster
+        .run(async || {
+            create!(User {
+                name: "B",
+                email: "b@example.com"
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+
+    // The new address is another account's, so the update fails, and everything rolls back.
+    let delivery = workos
+        .webhook(
+            "user.updated",
+            FakeUser::new("user_01").email("b@example.com"),
+        )
+        .id("event_03");
+    delivery
+        .clone()
+        .send(cluster.app())
+        .await
+        .assert_server_error();
+    let rows = stored(&cluster).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].1.is_none(), "a failed event isn't marked processed");
+    assert!(rows[0].2.is_some(), "it keeps the error");
+    assert_eq!(
+        cluster
+            .run(async || times_processed("event_03").await)
+            .await,
+        0
+    );
+
+    // Once the conflict is gone, WorkOS's retry goes through.
+    cluster
+        .run(async || {
+            db::table("users")
+                .filter(col("id").eq(taken.id))
+                .delete()
+                .await
+                .unwrap()
+        })
+        .await;
+    delivery.send(cluster.app()).await.assert_ok();
+    assert_eq!(
+        cluster
+            .run(async || times_processed("event_03").await)
+            .await,
+        1
+    );
+    let rows = stored(&cluster).await;
+    assert!(rows[0].1.is_some());
+}

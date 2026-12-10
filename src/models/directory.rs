@@ -1,0 +1,318 @@
+//! Directory Sync: each directory's users in `workos_directory_users`, their groups in
+//! `workos_directory_group_users`, and the local users and memberships made from them. Every
+//! change is an upsert keyed by WorkOS's ids that keeps the newest data, so a repeated, retried or
+//! late event changes nothing. Each runs in the transaction that processes its webhook, and locks
+//! the rows it changes, so two events about one person apply one after the other.
+
+use laravel::db::{self, col, values};
+use laravel::time::Timestamp;
+use workos::{DirectoryGroup, DirectoryUser, DsyncUserUpdatedData};
+
+use crate::Profile;
+use crate::service_provider::{Provisioning, Users};
+
+const USERS: &str = "workos_directory_users";
+const GROUPS: &str = "workos_directory_group_users";
+
+/// A directory's user, as an event describes them.
+pub(crate) struct Person<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) directory_id: &'a str,
+    pub(crate) organization_id: &'a str,
+    pub(crate) email: Option<&'a str>,
+    pub(crate) first_name: Option<&'a str>,
+    pub(crate) last_name: Option<&'a str>,
+    /// `active`, `suspended`, `inactive`, or `deleted`.
+    pub(crate) state: &'a str,
+    pub(crate) updated_at: Timestamp,
+}
+
+impl<'a> Person<'a> {
+    pub(crate) fn of(user: &'a DirectoryUser, deleted: bool) -> Self {
+        Self {
+            id: &user.id,
+            directory_id: &user.directory_id,
+            organization_id: &user.organization_id,
+            email: user.email.as_deref(),
+            first_name: user.first_name.as_deref(),
+            last_name: user.last_name.as_deref(),
+            state: if deleted {
+                "deleted"
+            } else {
+                user.state.as_ref()
+            },
+            updated_at: timestamp(&user.updated_at),
+        }
+    }
+
+    pub(crate) fn of_updated(user: &'a DsyncUserUpdatedData) -> Self {
+        Self {
+            id: &user.id,
+            directory_id: &user.directory_id,
+            organization_id: &user.organization_id,
+            email: user.email.as_deref(),
+            first_name: user.first_name.as_deref(),
+            last_name: user.last_name.as_deref(),
+            state: user.state.as_ref(),
+            updated_at: timestamp(&user.updated_at),
+        }
+    }
+}
+
+/// A WorkOS timestamp, or the epoch for one that isn't, which any real one is newer than.
+pub(crate) fn timestamp(text: &str) -> Timestamp {
+    text.parse().unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+/// Applies a directory user's state and provisions or deprovisions them; returns their local
+/// user's key. Data older than what's stored changes nothing.
+pub(crate) async fn sync_user(person: &Person<'_>) -> laravel::Result<Option<i64>> {
+    let inserted = db::table(USERS)
+        .insert_or_ignore(values! {
+            id: person.id,
+            directory_id: person.directory_id,
+            organization_id: person.organization_id,
+            email: person.email,
+            state: person.state,
+            created_user: false,
+            synced_at: person.updated_at,
+        })
+        .await?;
+    let (user_id, synced_at): (Option<i64>, Timestamp) = db::table(USERS)
+        .select(["user_id", "synced_at"])
+        .filter(col("id").eq(person.id))
+        .lock_for_update()
+        .first()
+        .await?
+        .ok_or_else(|| {
+            laravel::Error::msg(format!("the directory user `{}` disappeared", person.id))
+        })?;
+    if inserted == 0 {
+        if synced_at > person.updated_at {
+            return Ok(user_id);
+        }
+        db::table(USERS)
+            .filter(col("id").eq(person.id))
+            .update(
+                values! { email: person.email, state: person.state, synced_at: person.updated_at },
+            )
+            .await?;
+    }
+    if person.state == "active" {
+        provision(person, user_id).await.map(Some)
+    } else {
+        deprovision(person.id, person.organization_id, user_id).await?;
+        Ok(user_id)
+    }
+}
+
+/// Makes or updates the local user, and their membership with their groups' role.
+async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result<i64> {
+    let Some(profile) = Profile::from_directory(person.email, person.first_name, person.last_name)
+    else {
+        return Err(laravel::Error::msg(format!(
+            "the directory user `{}` has no email, which their local user needs",
+            person.id
+        )));
+    };
+    let users = laravel::resolve::<Users>().await?;
+    let existed = match user_id {
+        Some(_) => true,
+        None => (users.find_by_email)(profile.email.clone())
+            .await?
+            .is_some(),
+    };
+    let user_id = (users.sync)(profile).await?;
+    db::table(USERS)
+        .filter(col("id").eq(person.id))
+        .update(if existed {
+            values! { user_id: user_id }
+        } else {
+            values! { user_id: user_id, created_user: true }
+        })
+        .await?;
+    #[cfg(feature = "organizations")]
+    assign_role(person.id, person.organization_id, user_id).await?;
+    Ok(user_id)
+}
+
+/// Takes the person out of the directory's organization, and deletes the local user when the
+/// provider says to and the directory made them.
+async fn deprovision(
+    directory_user_id: &str,
+    organization_id: &str,
+    user_id: Option<i64>,
+) -> laravel::Result<()> {
+    let Some(user_id) = user_id else {
+        return Ok(());
+    };
+    #[cfg(feature = "organizations")]
+    crate::models::organization::leave(organization_id, user_id).await?;
+    #[cfg(not(feature = "organizations"))]
+    let _ = organization_id;
+    let created: Option<bool> = db::table(USERS)
+        .filter(col("id").eq(directory_user_id))
+        .value("created_user")
+        .await?;
+    if created == Some(true)
+        && laravel::resolve::<Provisioning>()
+            .await?
+            .delete_deprovisioned
+    {
+        let users = laravel::resolve::<Users>().await?;
+        (users.delete)(user_id).await?;
+        db::table(USERS)
+            .filter(col("user_id").eq(user_id))
+            .update(values! { user_id: None::<i64> })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Applies a group membership as of `at`, the event's time, then the person's role.
+pub(crate) async fn sync_member(
+    group: &DirectoryGroup,
+    user: &DirectoryUser,
+    member: bool,
+    at: Timestamp,
+) -> laravel::Result<Option<i64>> {
+    let inserted = db::table(GROUPS)
+        .insert_or_ignore(values! {
+            group_id: &group.id,
+            directory_user_id: &user.id,
+            directory_id: &group.directory_id,
+            group_name: &group.name,
+            member: member,
+            synced_at: at,
+        })
+        .await?;
+    if inserted == 0 {
+        let synced_at: Option<Timestamp> = db::table(GROUPS)
+            .filter(col("group_id").eq(&group.id) & col("directory_user_id").eq(&user.id))
+            .lock_for_update()
+            .value("synced_at")
+            .await?;
+        if synced_at.is_some_and(|synced_at| synced_at > at) {
+            return user_of(&user.id).await;
+        }
+        db::table(GROUPS)
+            .filter(col("group_id").eq(&group.id) & col("directory_user_id").eq(&user.id))
+            .update(values! { group_name: &group.name, member: member, synced_at: at })
+            .await?;
+    }
+    // The user's own data comes along: provision them if no user event has yet, and give them
+    // the role their groups now have.
+    let user_id = sync_user(&Person::of(user, false)).await?;
+    #[cfg(feature = "organizations")]
+    if let Some(user_id) = user_id
+        && active(&user.id).await?
+    {
+        assign_role(&user.id, &user.organization_id, user_id).await?;
+    }
+    Ok(user_id)
+}
+
+#[cfg(feature = "organizations")]
+async fn active(directory_user_id: &str) -> laravel::Result<bool> {
+    let state: Option<String> = db::table(USERS)
+        .filter(col("id").eq(directory_user_id))
+        .value("state")
+        .await?;
+    Ok(state.as_deref() == Some("active"))
+}
+
+/// A group's new name, which changes its members' roles when a mapping names it.
+pub(crate) async fn rename_group(group_id: &str, name: &str) -> laravel::Result<()> {
+    db::table(GROUPS)
+        .filter(col("group_id").eq(group_id))
+        .update(values! { group_name: name })
+        .await?;
+    reassign_roles(group_id).await
+}
+
+/// A deleted group: nobody is in it any more.
+pub(crate) async fn delete_group(group_id: &str, at: Timestamp) -> laravel::Result<()> {
+    db::table(GROUPS)
+        .filter(col("group_id").eq(group_id) & col("synced_at").le(at))
+        .update(values! { member: false, synced_at: at })
+        .await?;
+    reassign_roles(group_id).await
+}
+
+/// A deleted directory: every one of its users is deprovisioned.
+pub(crate) async fn delete_directory(directory_id: &str, at: Timestamp) -> laravel::Result<()> {
+    let people: Vec<(String, String, Option<i64>)> = db::table(USERS)
+        .select(["id", "organization_id", "user_id"])
+        .filter(col("directory_id").eq(directory_id) & col("state").ne("deleted"))
+        .get()
+        .await?;
+    for (id, organization_id, user_id) in people {
+        db::table(USERS)
+            .filter(col("id").eq(&id))
+            .update(values! { state: "deleted", synced_at: at })
+            .await?;
+        deprovision(&id, &organization_id, user_id).await?;
+    }
+    Ok(())
+}
+
+/// The local user of a directory user, if they have one.
+pub(crate) async fn user_of(directory_user_id: &str) -> laravel::Result<Option<i64>> {
+    Ok(db::table(USERS)
+        .filter(col("id").eq(directory_user_id))
+        .value::<Option<i64>>("user_id")
+        .await?
+        .flatten())
+}
+
+/// Makes the person a member of the directory's organization with the role of the first mapping
+/// that names one of their groups, else `member`.
+#[cfg(feature = "organizations")]
+async fn assign_role(
+    directory_user_id: &str,
+    organization_id: &str,
+    user_id: i64,
+) -> laravel::Result<()> {
+    let groups: Vec<String> = db::table(GROUPS)
+        .filter(col("directory_user_id").eq(directory_user_id) & col("member").eq(true))
+        .pluck("group_name")
+        .await?;
+    let provisioning = laravel::resolve::<Provisioning>().await?;
+    let role = provisioning
+        .group_roles
+        .iter()
+        .find(|(group, _)| groups.contains(group))
+        .map(|(_, role)| role.as_str());
+    crate::models::organization::join_as(organization_id, user_id, role).await
+}
+
+/// Applies the roles of a group's active members again, after the group changed.
+async fn reassign_roles(group_id: &str) -> laravel::Result<()> {
+    #[cfg(feature = "organizations")]
+    {
+        let people: Vec<(String, String, Option<i64>)> = db::table(USERS)
+            .select([
+                format!("{USERS}.id"),
+                format!("{USERS}.organization_id"),
+                format!("{USERS}.user_id"),
+            ])
+            .join(
+                GROUPS,
+                col(format!("{GROUPS}.directory_user_id")).eq(col(format!("{USERS}.id"))),
+            )
+            .filter(
+                col(format!("{GROUPS}.group_id")).eq(group_id)
+                    & col(format!("{USERS}.state")).eq("active"),
+            )
+            .get()
+            .await?;
+        for (id, organization_id, user_id) in people {
+            if let Some(user_id) = user_id {
+                assign_role(&id, &organization_id, user_id).await?;
+            }
+        }
+    }
+    #[cfg(not(feature = "organizations"))]
+    let _ = group_id;
+    Ok(())
+}

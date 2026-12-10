@@ -1,0 +1,292 @@
+//! Directory Sync: users provisioned and deprovisioned from directory events, idempotently and
+//! in any order, keeping local users unless the provider says to delete the ones it made.
+
+mod common;
+
+use common::{User, cluster, cluster_with, fixture, provider, with};
+use laravel::db::{self, col};
+use laravel::event;
+use laravel::model::create;
+use laravel_workos::{DirectoryUserCreated, DirectoryUserDeleted};
+use serde_json::{Value, json};
+
+fn directory_user(id: &str, email: &str, updated_at: &str) -> Value {
+    with(
+        fixture("dsync.user.created")["data"].clone(),
+        json!({ "id": id, "email": email, "updated_at": updated_at }),
+    )
+}
+
+async fn user_named(cluster: &common::Cluster, email: &str) -> Option<User> {
+    let email = email.to_owned();
+    cluster
+        .run(async || User::first_where(User::email.eq(email)).await.unwrap())
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provisioned_directory_user_becomes_one_local_user_however_often_its_sent() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    let events = cluster
+        .run(async || event::fake().only::<DirectoryUserCreated>())
+        .await;
+
+    let created = fixture("dsync.user.created");
+    workos
+        .webhook("dsync.user.created", created["data"].clone())
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let veda = user_named(&cluster, "veda@foo-corp.com")
+        .await
+        .expect("Veda is provisioned");
+    assert_eq!(veda.name, "Veda Torp");
+    assert!(
+        veda.email_verified_at.is_some(),
+        "her directory vouches for her address"
+    );
+    assert!(
+        veda.workos_id.is_none(),
+        "she hasn't signed in through AuthKit yet"
+    );
+    events.assert_dispatched_where::<DirectoryUserCreated>(|event| event.user_id == Some(veda.id));
+
+    // Another delivery of the same data, as a new event, changes nothing.
+    workos
+        .webhook("dsync.user.created", created["data"].clone())
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(
+        cluster
+            .run(async || User::query().count().await.unwrap())
+            .await,
+        1
+    );
+
+    // When she signs in, her AuthKit user links to the same account.
+    workos
+        .sign_in(
+            cluster.app(),
+            laravel_workos::FakeUser::new("user_veda").email("veda@foo-corp.com"),
+        )
+        .await
+        .assert_redirect_to("/");
+    let linked = user_named(&cluster, "veda@foo-corp.com").await.unwrap();
+    assert_eq!(
+        (linked.id, linked.workos_id.as_deref()),
+        (veda.id, Some("user_veda"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_event_with_older_data_changes_nothing() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+
+    // The update arrives first, then the creation it follows.
+    let newer = with(
+        directory_user(
+            "directory_user_01",
+            "lela@example.com",
+            "2021-06-26T10:00:00.000Z",
+        ),
+        json!({ "first_name": "Lela", "last_name": "Block-Smith" }),
+    );
+    workos
+        .webhook("dsync.user.updated", newer)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let older = with(
+        directory_user(
+            "directory_user_01",
+            "lela@example.com",
+            "2021-06-25T10:00:00.000Z",
+        ),
+        json!({ "first_name": "Lela", "last_name": "Block" }),
+    );
+    workos
+        .webhook("dsync.user.created", older)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(
+        user_named(&cluster, "lela@example.com").await.unwrap().name,
+        "Lela Block-Smith"
+    );
+
+    // A deletion older than the state stored doesn't deprovision either.
+    let stale_delete = directory_user(
+        "directory_user_01",
+        "lela@example.com",
+        "2021-06-25T11:00:00.000Z",
+    );
+    workos
+        .webhook("dsync.user.deleted", stale_delete)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let state: Option<String> = cluster
+        .run(async || {
+            db::table("workos_directory_users")
+                .filter(col("id").eq("directory_user_01"))
+                .value("state")
+                .await
+                .unwrap()
+        })
+        .await;
+    assert_eq!(state.as_deref(), Some("active"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deprovisioning_keeps_the_local_user_by_default() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    let events = cluster
+        .run(async || event::fake().only::<DirectoryUserDeleted>())
+        .await;
+    let created = directory_user(
+        "directory_user_01",
+        "lela@example.com",
+        "2021-06-25T10:00:00.000Z",
+    );
+    workos
+        .webhook("dsync.user.created", created)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let lela = user_named(&cluster, "lela@example.com").await.unwrap();
+
+    let deleted = with(
+        fixture("dsync.user.deleted")["data"].clone(),
+        json!({ "id": "directory_user_01", "email": "lela@example.com", "updated_at": "2021-06-26T10:00:00.000Z" }),
+    );
+    workos
+        .webhook("dsync.user.deleted", deleted)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert!(user_named(&cluster, "lela@example.com").await.is_some());
+    events.assert_dispatched_where::<DirectoryUserDeleted>(|event| event.user_id == Some(lela.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn told_to_it_deletes_the_users_the_directory_made_and_keeps_the_others() {
+    let cluster = cluster_with(1, |_| provider().delete_deprovisioned_users()).await;
+    let workos = cluster.fake(0).await;
+    // Taylor had an account before her directory linked it.
+    cluster
+        .run(async || {
+            create!(User {
+                name: "Taylor",
+                email: "taylor@example.com"
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+    for (id, email) in [
+        ("directory_user_01", "lela@example.com"),
+        ("directory_user_02", "taylor@example.com"),
+    ] {
+        let created = directory_user(id, email, "2021-06-25T10:00:00.000Z");
+        workos
+            .webhook("dsync.user.created", created)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    }
+
+    // Suspended in the directory: an update to a state other than active deprovisions.
+    for (id, email) in [
+        ("directory_user_01", "lela@example.com"),
+        ("directory_user_02", "taylor@example.com"),
+    ] {
+        let suspended = with(
+            directory_user(id, email, "2021-06-26T10:00:00.000Z"),
+            json!({ "state": "suspended", "previous_attributes": {} }),
+        );
+        workos
+            .webhook("dsync.user.updated", suspended)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    }
+    assert!(
+        user_named(&cluster, "lela@example.com").await.is_none(),
+        "the directory made Lela"
+    );
+    assert!(
+        user_named(&cluster, "taylor@example.com").await.is_some(),
+        "Taylor's account was hers already"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_directory_deprovisions_all_its_users() {
+    let cluster = cluster_with(1, |_| provider().delete_deprovisioned_users()).await;
+    let workos = cluster.fake(0).await;
+    let directory = fixture("dsync.deleted")["data"].clone();
+    for (id, email) in [
+        ("directory_user_01", "a@example.com"),
+        ("directory_user_02", "b@example.com"),
+    ] {
+        let created = with(
+            directory_user(id, email, "2021-06-25T10:00:00.000Z"),
+            json!({ "directory_id": directory["id"] }),
+        );
+        workos
+            .webhook("dsync.user.created", created)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    }
+    assert_eq!(
+        cluster
+            .run(async || User::query().count().await.unwrap())
+            .await,
+        2
+    );
+
+    workos
+        .webhook("dsync.deleted", directory)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(
+        cluster
+            .run(async || User::query().count().await.unwrap())
+            .await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_user_without_an_email_is_kept_for_a_retry_with_the_reason() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    let nameless = with(
+        fixture("dsync.user.created")["data"].clone(),
+        json!({ "email": null }),
+    );
+    workos
+        .webhook("dsync.user.created", nameless)
+        .send(cluster.app())
+        .await
+        .assert_server_error();
+    let error: Option<Option<String>> = cluster
+        .run(async || {
+            db::table("workos_webhook_events")
+                .value("last_error")
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(
+        error
+            .flatten()
+            .is_some_and(|error| error.contains("has no email"))
+    );
+}

@@ -1,0 +1,115 @@
+use laravel::errors::Status;
+
+/// What can go wrong between the application and WorkOS, each with its HTTP status and a message
+/// that says what to do next. Keys, the cookie password and tokens never appear in one.
+///
+/// ```
+/// let error = laravel_workos::Error::NotConfigured("WORKOS_API_KEY");
+/// assert!(error.to_string().contains("set WORKOS_API_KEY"));
+/// ```
+#[derive(Debug, thiserror::Error, Status)]
+#[non_exhaustive]
+pub enum Error {
+    /// A setting WorkOS needs is missing: the variable to set.
+    #[error(
+        "WorkOS isn't configured: set {0} in the environment. The API key and client ID are on the WorkOS dashboard's API Keys page."
+    )]
+    #[status(500)]
+    NotConfigured(&'static str),
+
+    /// A setting has a value that can't work.
+    #[error("{0}")]
+    #[status(500)]
+    InvalidConfig(String),
+
+    /// The callback's state isn't the one this browser's sign-in started with: an old or copied
+    /// link, or a sign-in started in another browser.
+    #[error("This sign-in has expired or was started in another browser. Sign in again.")]
+    #[status(403)]
+    InvalidState,
+
+    /// AuthKit sent the user back without signing them in, as when they cancel; WorkOS's
+    /// description of why.
+    #[error("The sign-in didn't complete: {0}. Sign in again.")]
+    #[status(403)]
+    SignInFailed(String),
+
+    /// WorkOS refused a request or couldn't be reached: what it said, and its request id.
+    #[error("WorkOS {0}")]
+    #[status(502)]
+    WorkOS(String),
+
+    /// A webhook whose `WorkOS-Signature` doesn't match its body and the secret, or is too old.
+    #[error(
+        "The webhook's WorkOS-Signature doesn't verify ({0}): check that WORKOS_WEBHOOK_SECRET is this endpoint's secret on the WorkOS dashboard's Webhooks page."
+    )]
+    #[status(400)]
+    InvalidSignature(String),
+
+    /// A webhook body that isn't a WorkOS event.
+    #[error("The webhook isn't a WorkOS event: {0}")]
+    #[status(400)]
+    InvalidWebhook(String),
+
+    /// An organization that isn't linked to a WorkOS organization yet: its name.
+    #[error(
+        "The organization `{0}` isn't linked to a WorkOS organization yet: a member signing in through it links it, or pass its WorkOS id (org_...)."
+    )]
+    #[status(422)]
+    NotLinked(String),
+
+    /// Someone signed in with an email that an account here already has, which their WorkOS user
+    /// can't take: the address isn't verified, or the account is linked to another WorkOS user.
+    #[error(
+        "An account with {0} already exists, and this sign-in can't be linked to it: verify the email address with WorkOS, or sign in as the account's owner."
+    )]
+    #[status(409)]
+    AccountExists(String),
+
+    /// A user model the package can't create users of: what to change.
+    #[error("{0}")]
+    #[status(500)]
+    UserModel(String),
+}
+
+impl Error {
+    /// An error of the SDK's as one of ours, a `502` that says what failed: WorkOS's status, code,
+    /// message and request id, never the request it answered, which may hold a key or a token.
+    /// `context` is what the call was for, as "read the organization".
+    ///
+    /// ```no_run
+    /// # async fn example(client: laravel_workos::workos::Client) -> laravel::Result<()> {
+    /// use laravel_workos::Error;
+    ///
+    /// let organization = client
+    ///     .organizations()
+    ///     .get_organization("org_01HXYZ")
+    ///     .await
+    ///     .map_err(|error| Error::from_sdk("read the organization", &error))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn from_sdk(context: &str, error: &workos::Error) -> Self {
+        let Some(api) = error.api() else {
+            // A body the SDK can't read could be an answer that holds tokens, which serde's
+            // message would quote, so only the kind of failure is kept.
+            return Self::WorkOS(match error {
+                workos::Error::Decode(_) => {
+                    format!("answered in a shape the SDK doesn't read, to {context}")
+                }
+                workos::Error::Network(error) => {
+                    format!("couldn't be reached to {context}: {error}")
+                }
+                _ => format!("couldn't {context}: {error}"),
+            });
+        };
+        let mut message = format!("refused to {context} ({}", api.status);
+        if let Some(code) = &api.code {
+            message.push_str(&format!(" {code}"));
+        }
+        message.push_str(&format!("): {}", api.message));
+        if let Some(id) = &api.request_id {
+            message.push_str(&format!(" (request id {id})"));
+        }
+        Self::WorkOS(message)
+    }
+}

@@ -1,0 +1,56 @@
+[package]
+name = "laravel-workos"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "WorkOS for Laravel Rust: AuthKit sign-in and sessions, SSO, Directory Sync, verified and queued webhooks, the Admin Portal, a fake for tests, and laravel-organization's organizations kept in sync."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-workos"
+homepage = "https://packages.atomesh.io/packages/laravel-workos"
+keywords = ["laravel", "workos", "authkit", "sso", "scim"]
+categories = ["web-programming", "authentication"]
+publish = false
+exclude = [".env", "*.sqlite*"]
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["organizations", "laravel/database-sqlite"]
+
+[features]
+default = []
+# WorkOS organizations, memberships, roles and directory groups mapped onto laravel-organization.
+organizations = ["dep:laravel-organization"]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+# `laravel_workos::fake()` finds the application's `WorkOS` service without awaiting, as the
+# framework's own fakes do, which only the core crate's `container::built` can.
+laravel-core = { package = "laravel-rust-core", version = "=0.3.0", default-features = false }
+# `WorkOSSession` turns a guest away with the framework's own `unauthenticated()` error, so a
+# browser goes to the login page as `Authenticated` sends it; `laravel` doesn't re-export it.
+laravel-http = { package = "laravel-rust-http", version = "=0.3.0", default-features = false }
+# WorkOS's own SDK: AuthKit URLs and PKCE, the code exchange, sealed sessions verified against the
+# environment's JWKS, refresh, sign-out, webhook signatures and the Admin Portal. Its requests go
+# through the framework's HTTP client (`services::Transport`), so it needs no reqwest of its own.
+workos = { version = "4", default-features = false }
+laravel-organization = { version = "0.2", optional = true }
+# The rest are already in the tree through laravel-rust and workos. `aws-lc-rs` signs the fake's
+# access tokens, `async-trait` implements the SDK's `HttpTransport`, `sha2` derives the session
+# key from `APP_KEY`, and `subtle` compares the sign-in state in constant time.
+async-trait = "0.1"
+aws-lc-rs = "1"
+base64 = "0.22"
+bytes = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2.6"
+thiserror = "2"
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

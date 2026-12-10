@@ -1,0 +1,428 @@
+//! With the `organizations` feature: WorkOS organizations, memberships, roles and directory
+//! groups as laravel-organization's, kept in step by sign-ins and webhooks.
+
+#![cfg(feature = "organizations")]
+
+mod common;
+
+use common::{User, cluster, fixture, with};
+use laravel_organization::{HasOrganizations, Organization, Role};
+use laravel_workos::{FakeUser, WorkOSOrganization};
+use serde_json::{Value, json};
+
+async fn organization(cluster: &common::Cluster, workos_id: &str) -> Organization {
+    let id = workos_id.to_owned();
+    cluster
+        .run(async || {
+            Organization::find_by_workos_id(&id)
+                .await
+                .unwrap()
+                .expect("the organization is linked")
+        })
+        .await
+}
+
+async fn user(cluster: &common::Cluster, workos_id: &str) -> User {
+    let id = workos_id.to_owned();
+    cluster
+        .run(async || {
+            User::first_where(User::workos_id.eq(id))
+                .await
+                .unwrap()
+                .expect("the user exists")
+        })
+        .await
+}
+
+async fn role_of(
+    cluster: &common::Cluster,
+    user: &User,
+    organization: &Organization,
+) -> Option<Role> {
+    cluster
+        .run(async || user.role_in(organization).await.unwrap())
+        .await
+}
+
+fn membership(user: &str, role: &str, status: &str, updated_at: &str) -> Value {
+    with(
+        fixture("organization_membership.created")["data"].clone(),
+        json!({
+            "user_id": user,
+            "organization_id": "org_01",
+            "status": status,
+            "role": { "slug": role },
+            "updated_at": updated_at,
+        }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signing_in_to_a_workos_organization_makes_its_organization_and_membership() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await.organization("org_01", "Acme");
+
+    let dana = workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_dana").organization("org_01", "admin"),
+        )
+        .await;
+    dana.assert_redirect_to("/");
+    let acme = organization(&cluster, "org_01").await;
+    let dana = user(&cluster, "user_dana").await;
+    assert_eq!(
+        (acme.name.as_str(), acme.owner_id),
+        ("Acme", dana.id),
+        "its first member owns it"
+    );
+    assert_eq!(
+        cluster
+            .run(async || acme.workos_id().await.unwrap())
+            .await
+            .as_deref(),
+        Some("org_01")
+    );
+
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_fox").organization("org_01", "member"),
+        )
+        .await
+        .assert_redirect_to("/");
+    let fox = user(&cluster, "user_fox").await;
+    assert_eq!(role_of(&cluster, &fox, &acme).await, Some(Role::Member));
+
+    // Their role at WorkOS changed: the next sign-in brings it.
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_fox").organization("org_01", "admin"),
+        )
+        .await
+        .assert_redirect_to("/");
+    assert_eq!(role_of(&cluster, &fox, &acme).await, Some(Role::Admin));
+    assert_eq!(
+        cluster
+            .run(async || Organization::query().count().await.unwrap())
+            .await,
+        1
+    );
+
+    // A role laravel-organization doesn't have gives its lowest.
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_fox").organization("org_01", "billing-viewer"),
+        )
+        .await
+        .assert_redirect_to("/");
+    assert_eq!(role_of(&cluster, &fox, &acme).await, Some(Role::Member));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn membership_webhooks_keep_members_and_roles_and_late_ones_change_nothing() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await.organization("org_01", "Acme");
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_dana").organization("org_01", "admin"),
+        )
+        .await;
+    workos
+        .sign_in(cluster.app(), FakeUser::new("user_fox"))
+        .await;
+    let (acme, fox) = (
+        organization(&cluster, "org_01").await,
+        user(&cluster, "user_fox").await,
+    );
+    assert_eq!(role_of(&cluster, &fox, &acme).await, None);
+
+    // Invited: pending isn't a member yet.
+    let pending = membership("user_fox", "member", "pending", "2026-12-10T10:00:00.000Z");
+    workos
+        .webhook("organization_membership.created", pending)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &fox, &acme).await, None);
+
+    let accepted = membership("user_fox", "member", "active", "2026-12-10T10:01:00.000Z");
+    workos
+        .webhook("organization_membership.updated", accepted)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &fox, &acme).await, Some(Role::Member));
+
+    let promoted = membership("user_fox", "admin", "active", "2026-12-10T10:03:00.000Z");
+    workos
+        .webhook("organization_membership.updated", promoted)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &fox, &acme).await, Some(Role::Admin));
+
+    // A retry of an older update arrives after the newer one.
+    let late = membership("user_fox", "member", "active", "2026-12-10T10:02:00.000Z");
+    workos
+        .webhook("organization_membership.updated", late)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &fox, &acme).await, Some(Role::Admin));
+
+    let removed = membership("user_fox", "admin", "active", "2026-12-10T10:04:00.000Z");
+    workos
+        .webhook("organization_membership.deleted", removed)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &fox, &acme).await, None);
+
+    // A membership of someone who hasn't signed in here waits for their first sign-in.
+    let stranger = membership(
+        "user_stranger",
+        "member",
+        "active",
+        "2026-12-10T10:05:00.000Z",
+    );
+    workos
+        .webhook("organization_membership.created", stranger)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_who_leaves_hands_over_and_an_empty_organization_is_trashed() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await.organization("org_01", "Acme");
+    for (user, role) in [
+        ("user_dana", "member"),
+        ("user_fox", "member"),
+        ("user_ada", "admin"),
+    ] {
+        workos
+            .sign_in(
+                cluster.app(),
+                FakeUser::new(user).organization("org_01", role),
+            )
+            .await
+            .assert_redirect_to("/");
+    }
+    let ada = user(&cluster, "user_ada").await;
+
+    // Dana made it, so she owns it; she leaves, and Ada, the admin, takes over. (The events are
+    // dated after the sign-ins, whose state they replace.)
+    let gone = membership("user_dana", "member", "active", "2030-01-01T11:00:00.000Z");
+    workos
+        .webhook("organization_membership.deleted", gone)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let acme = organization(&cluster, "org_01").await;
+    assert_eq!(acme.owner_id, ada.id);
+    let dana = user(&cluster, "user_dana").await;
+    assert_eq!(role_of(&cluster, &dana, &acme).await, None);
+
+    for user in ["user_fox", "user_ada"] {
+        let gone = membership(user, "member", "active", "2030-01-01T11:01:00.000Z");
+        workos
+            .webhook("organization_membership.deleted", gone)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    }
+    assert!(
+        organization(&cluster, "org_01").await.trashed(),
+        "nobody is left"
+    );
+
+    // Someone joining, later, brings it back, as its owner.
+    cluster.app().travel_to(
+        "2031-01-01T00:00:00Z"
+            .parse::<laravel::time::Timestamp>()
+            .unwrap(),
+    );
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_fox").organization("org_01", "member"),
+        )
+        .await
+        .assert_redirect_to("/");
+    let acme = organization(&cluster, "org_01").await;
+    let fox = user(&cluster, "user_fox").await;
+    assert!(!acme.trashed());
+    assert_eq!(acme.owner_id, fox.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn organization_webhooks_rename_and_trash_the_local_one() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await.organization("org_01", "Acme");
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_dana").organization("org_01", "admin"),
+        )
+        .await;
+
+    let renamed =
+        json!({ "object": "organization", "id": "org_01", "name": "Acme Inc.", "domains": [] });
+    workos
+        .webhook("organization.updated", renamed.clone())
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(organization(&cluster, "org_01").await.name, "Acme Inc.");
+
+    workos
+        .webhook("organization.deleted", renamed)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert!(organization(&cluster, "org_01").await.trashed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_groups_give_roles_by_the_providers_mapping() {
+    let cluster = cluster(1).await;
+    let organization_id =
+        fixture("dsync.group.user_added")["data"]["group"]["organization_id"].clone();
+    let workos = cluster
+        .fake(0)
+        .await
+        .organization(organization_id.as_str().unwrap(), "Foo Corp");
+    let added = fixture("dsync.group.user_added")["data"].clone();
+    let admins = with(
+        added.clone(),
+        json!({ "group": with(added["group"].clone(), json!({ "name": "Admins" })) }),
+    );
+
+    // Veda, provisioned first, owns the organization; Eric joins it.
+    workos
+        .webhook(
+            "dsync.user.created",
+            fixture("dsync.user.created")["data"].clone(),
+        )
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    workos
+        .webhook("dsync.group.user_added", added.clone())
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let foo = cluster
+        .run(async || {
+            Organization::find_by_workos_id(organization_id.as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+    let eric = cluster
+        .run(async || {
+            User::first_where(User::email.eq("eric@example.com"))
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+    // "Developers" maps to nothing, so Eric is a member.
+    assert_eq!(role_of(&cluster, &eric, &foo).await, Some(Role::Member));
+
+    // In "Admins", which maps to admin, he's an admin; out of it, a member again.
+    let mut later = admins.clone();
+    later["group"]["id"] = json!("directory_group_admins");
+    workos
+        .webhook("dsync.group.user_added", later.clone())
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &eric, &foo).await, Some(Role::Admin));
+    workos
+        .webhook("dsync.group.user_removed", later.clone())
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &eric, &foo).await, Some(Role::Member));
+
+    // Renaming a group he's in to "Admins" makes him an admin.
+    workos
+        .webhook("dsync.group.user_added", later)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let renamed = with(
+        added["group"].clone(),
+        json!({ "name": "Admins", "previous_attributes": {} }),
+    );
+    workos
+        .webhook("dsync.group.updated", renamed)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &eric, &foo).await, Some(Role::Admin));
+
+    // Deprovisioned, he leaves the organization; his user stays.
+    let deleted = with(
+        added["user"].clone(),
+        json!({ "updated_at": "2030-01-01T00:00:00.000Z" }),
+    );
+    workos
+        .webhook("dsync.user.deleted", deleted)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(role_of(&cluster, &eric, &foo).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_portal_link_takes_a_linked_organization() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await.organization("org_01", "Acme");
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_dana").organization("org_01", "admin"),
+        )
+        .await;
+    let acme = organization(&cluster, "org_01").await;
+    let url = cluster
+        .run(async || laravel_workos::admin_portal(&acme).sso().await.unwrap())
+        .await;
+    assert!(url.starts_with("https://setup.workos.com/portal/launch"));
+    workos.assert_sent(|request| {
+        request.path == "/portal/generate_link" && request.body["organization"] == "org_01"
+    });
+
+    // One that isn't linked says how it gets linked.
+    let local = cluster
+        .run(async || {
+            laravel::model::create!(Organization {
+                name: "Local",
+                owner_id: acme.owner_id
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+    let error = cluster
+        .run(async || {
+            laravel_workos::admin_portal(&local)
+                .sso()
+                .await
+                .unwrap_err()
+                .to_string()
+        })
+        .await;
+    assert!(
+        error.contains("isn't linked to a WorkOS organization yet"),
+        "{error}"
+    );
+}
