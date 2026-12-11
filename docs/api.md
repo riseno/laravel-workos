@@ -10,6 +10,7 @@ traits and the common types. Methods return `laravel::Result`; a failure carries
 | --- | --- | --- |
 | `WorkOSServiceProvider<U>` | `::<User>::new()` | Registers the configuration, the routes, `ValidateSessionWithWorkOS` on `web`, the migrations, `ProcessWebhook`, and `workos:prune` daily on one runner |
 | | `.group_role(group, role)` | With `organizations`: a Directory Sync group's name, and the laravel-organization role its members get; the first mapping that names a group of theirs decides, else `member`. A role that isn't configured, or `owner`, stops the application from booting |
+| | `.choose_owner_using(\|organization, members\| async { .. })` | With `organizations`: who owns a WorkOS organization's `Organization`, each time it needs an owner: made or brought back (`members`: the person joining), or its owner leaving (`members`: the ones who stay). `organization` is the `workos::Organization`, `members` laravel-organization's `Member`s; return a user's key, a member or not, or `None` for the package's choice. A key with no user is `Error::InvalidConfig` |
 | | `.delete_deprovisioned_users()` | Delete a deprovisioned user Directory Sync made; off by default |
 | `HasWorkOSId` | `impl HasWorkOSId for User {}` | The user as WorkOS knows them; its key is a `UserKey`. With `organizations`, also laravel-organization's `HasOrganizations` |
 | | `.workos_id() -> Option<String>` | The `workos_id` column |
@@ -52,9 +53,9 @@ Redirects out of the application answer an Inertia visit with `409` and `X-Inert
 | `WorkOSOrganization` | trait, for `laravel_organization::Organization` | |
 | | `.workos_id() -> Option<String>` | Its WorkOS organization |
 | | `Organization::find_by_workos_id(id) -> Option<Organization>` | The one linked to it |
-| Sign-in into an organization | | Creates and links the organization the first time (name from WorkOS, the member as owner), then makes the member's role the session's |
+| Sign-in into an organization | | Creates and links the organization the first time (name from WorkOS, the member as owner, or the user `choose_owner_using` chooses), then makes the member's role the session's |
 | `organization_membership.*` | | Active membership: member with the role of that name; pending, inactive or deleted: not a member. Data older than what's applied is ignored |
-| An owner leaving | | Hands it to the member with the highest role; nobody left trashes it; a later joiner restores it as owner |
+| An owner leaving | | Hands it to the user `choose_owner_using` chooses, else the member with the highest role; nobody left trashes it; a later joiner restores it as owner, or the user `choose_owner_using` chooses |
 | `organization.updated`, `organization.deleted` | | Rename; trash |
 
 A role slug that laravel-organization doesn't list is its lowest role, with a warning; `owner` is
@@ -64,7 +65,7 @@ never given by a slug.
 
 | Event | Does |
 | --- | --- |
-| `dsync.user.created`, `dsync.user.updated` (active) | Provision: `sync_from_workos` by email; with `organizations`, join the directory's organization with the groups' role |
+| `dsync.user.created`, `dsync.user.updated` (active) | Provision: `sync_from_workos` by email; with `organizations`, join the directory's organization with the groups' role. An existing account with the email is linked only when the email is on one of the organization's verified domains (`verified` or `legacy_verified`, the whole domain, any case), or the organization's directory linked it before; otherwise it's left alone with a warning, and `user_id` is `None` |
 | `dsync.user.updated` (suspended, inactive), `dsync.user.deleted` | Deprovision: leave the organization; delete the user only with `delete_deprovisioned_users()` when the directory made them |
 | `dsync.group.user_added`, `dsync.group.user_removed` | Membership of the group as of the event's time; the role again |
 | `dsync.group.updated`, `dsync.group.deleted` | The group's name, or nobody in it; its members' roles again |
@@ -84,9 +85,10 @@ Rows: `workos_directory_users` (keyed by the directory user's id, newest `update
 | `DirectoryUserAddedToGroup`, `DirectoryUserRemovedFromGroup` | `event_id`, `directory_user`, `group`, `user_id` | `dsync.group.user_added`, `user_removed` |
 | `SessionCreated`, `SessionRevoked` | `event_id`, `session`, `user_id` | `session.*`; `revoked` ends the local session |
 | `WebhookReceived` | `event: workos::EventSchema` | Every event |
-| `ProcessWebhook` | job `{ id }`, 5 tries, backoff 10 s, 1 min, 5 min, 30 min | Marks the event processed in the transaction that processes it; listeners run after it commits |
+| `ProcessWebhook` | job `{ id }`, 5 tries, backoff 10 s, 1 min, 5 min, 30 min | Marks the event processed in the transaction that processes it; listeners run after it commits. A listener that fails marks it unprocessed again, so the retry processes it and runs its listeners again: at least once |
 
-`user_id` is the local user's key, when the person has one. Every event derives `Event` and
+`user_id` is the local user's key, when the person has one. `event_id` is the same on every retry,
+for a listener that must act once to remember. Every event derives `Event` and
 `Queueable`, so `#[listener(queued)]` works. Payloads that leave out fields the SDK's types require
 (`object`, `raw_attributes`, `directory_managed`, a session's `auth_method`, `status`,
 `expires_at`) are filled with neutral values first, as WorkOS's documented examples do.
@@ -115,6 +117,7 @@ Rows: `workos_directory_users` (keyed by the directory user's id, newest `update
 | --- | --- | --- |
 | `fake() -> WorkOSFake` | in an application's context | WorkOS from memory until the handle drops; its own signing key and JWKS; checks PKCE, single-use codes and refresh tokens |
 | `WorkOSFake` | `.organization(id, name)` | Name an organization for `get_organization` |
+| | `.verified_domain(id, domain)` | Give it a verified domain, on which Directory Sync links existing accounts |
 | | `.sign_in(&app, FakeUser) -> TestResponse` | `/login`, then the callback with a code for the user |
 | | `.webhook(event, data) -> FakeWebhook` | A delivery; `data` is a `FakeUser` or JSON |
 | | `.revoke_sessions()` | The next refresh fails, as a session ended at WorkOS |

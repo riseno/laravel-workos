@@ -34,7 +34,9 @@ use crate::{Error, Profile};
 /// The event is marked processed in the transaction that processes it, so however many times it's
 /// delivered or queued, and however many workers run, it's processed once: a second worker waits
 /// for the first's row lock, then finds it processed. A failure rolls everything back, keeps the
-/// error in `last_error`, and the queue tries again.
+/// error in `last_error`, and the queue tries again. A listener that fails after the commit marks
+/// the event unprocessed again, so the retry processes it again and runs its listeners again: they
+/// run at least once, and may see an event twice.
 #[derive(Debug, Clone, Queueable)]
 pub struct ProcessWebhook {
     /// WorkOS's id for the event, `event_...`.
@@ -57,8 +59,13 @@ impl ProcessWebhook {
         })
         .await;
         if let Err(error) = &outcome {
-            tracing::warn!(event = id, %error, "a WorkOS webhook couldn't be processed yet");
-            webhook_event::failed(id, &error.to_string()).await?;
+            let reason = format!("{error:#}");
+            tracing::warn!(
+                event = id,
+                error = reason,
+                "a WorkOS webhook couldn't be processed yet"
+            );
+            webhook_event::failed(id, &reason, error.is::<db::AfterCommitError>()).await?;
         }
         outcome
     }

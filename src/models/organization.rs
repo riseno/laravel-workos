@@ -4,10 +4,10 @@
 use laravel::db::{self, col, values};
 use laravel::model::create;
 use laravel::time::Timestamp;
-use laravel_organization::{Organization, OrganizationConfig, Role};
+use laravel_organization::{Member, Organization, OrganizationConfig, Role};
 
-use crate::service_provider::Users;
-use crate::{Error, WorkOS};
+use crate::WorkOS;
+use crate::service_provider::{Provisioning, Users};
 
 const ORGANIZATIONS: &str = "workos_organizations";
 const MEMBERSHIPS: &str = "workos_memberships";
@@ -152,18 +152,21 @@ pub(crate) async fn signed_in(
 }
 
 /// Makes the local user a member of the WorkOS organization's local one, with the role named
-/// `role` (`member` when `None`), creating the organization with them as its owner if it's new.
+/// `role` (`member` when `None`), creating the organization if it's new, owned by the user
+/// `choose_owner_using` chooses, else by them.
 pub(crate) async fn join_as(
     organization_id: &str,
     user_id: i64,
     role: Option<&str>,
 ) -> laravel::Result<()> {
-    let organization = ensure(organization_id, user_id).await?;
+    let role = role_named(role.unwrap_or("member"));
+    let organization = ensure(organization_id, user_id, role).await?;
     let users = laravel::resolve::<Users>().await?;
     (users.set_member)(
+        organization_id.to_owned(),
         organization,
         user_id,
-        Some(role_named(role.unwrap_or("member"))),
+        Some(role),
     )
     .await
 }
@@ -174,24 +177,49 @@ pub(crate) async fn leave(organization_id: &str, user_id: i64) -> laravel::Resul
         return Ok(());
     };
     let users = laravel::resolve::<Users>().await?;
-    (users.set_member)(organization, user_id, None).await
+    (users.set_member)(organization_id.to_owned(), organization, user_id, None).await
 }
 
-/// The local organization of a WorkOS one, made and linked the first time, with `owner` as its
-/// owner, as every laravel-organization organization has one. Two servers making it at once make
-/// one: the link's insert waits for the other's to commit, then finds it.
-async fn ensure(workos_id: &str, owner: i64) -> laravel::Result<Organization> {
+/// The user the provider's `choose_owner_using` chooses to own the WorkOS organization
+/// `workos_id`'s local one, among `members`; `None` without it, or when it leaves the choice to
+/// the package.
+pub(crate) async fn chosen_owner(
+    workos_id: &str,
+    members: Vec<Member>,
+) -> laravel::Result<Option<i64>> {
+    let Some(choose) = laravel::resolve::<Provisioning>()
+        .await?
+        .choose_owner
+        .clone()
+    else {
+        return Ok(None);
+    };
+    let organization = WorkOS::current().await?.organization(workos_id).await?;
+    choose(organization, members).await
+}
+
+/// The user `user_id`, joining with `role` now, as `choose_owner_using` is told of them.
+pub(crate) fn joining(user_id: i64, role: Role) -> Member {
+    Member {
+        user_id,
+        role,
+        inherited: false,
+        joined_at: laravel::now().timestamp(),
+    }
+}
+
+/// The local organization of a WorkOS one, made and linked the first time, with the user
+/// `choose_owner_using` chooses, else the user `user_id` joining with `role`, as its owner, as
+/// every laravel-organization organization has one. Two servers making it at once make one: the
+/// link's insert waits for the other's to commit, then finds it.
+async fn ensure(workos_id: &str, user_id: i64, role: Role) -> laravel::Result<Organization> {
     if let Some(organization) = linked(workos_id).await? {
         return Ok(organization);
     }
-    let name = WorkOS::current()
+    let name = WorkOS::current().await?.organization(workos_id).await?.name;
+    let owner = chosen_owner(workos_id, vec![joining(user_id, role)])
         .await?
-        .client()?
-        .organizations()
-        .get_organization(workos_id)
-        .await
-        .map_err(|error| Error::from_sdk("read the organization", &error))?
-        .name;
+        .unwrap_or(user_id);
     db::transaction(async |_| {
         let now = laravel::now().timestamp();
         let claimed = db::table(ORGANIZATIONS)
@@ -221,7 +249,12 @@ async fn ensure(workos_id: &str, owner: i64) -> laravel::Result<Organization> {
                 "the WorkOS organization `{workos_id}` is being linked; try again"
             ))
         })?;
-        Organization::query().find_or_fail(id).await
+        // Locking, as MySQL's plain reads keep the transaction's snapshot, from before the other
+        // server made it.
+        Organization::query()
+            .lock_for_update()
+            .find_or_fail(id)
+            .await
     })
     .await
 }

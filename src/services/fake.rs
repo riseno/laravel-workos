@@ -80,6 +80,7 @@ impl FakeState {
             all_revoked: AtomicBool::new(false),
             outage: AtomicBool::new(false),
             organizations: Mutex::default(),
+            domains: Mutex::default(),
             requests: Mutex::default(),
             next: AtomicU64::new(1),
         });
@@ -111,6 +112,17 @@ impl WorkOSFake {
     /// ```
     pub fn organization(self, id: &str, name: &str) -> Self {
         lock(&self.state.store.organizations).insert(id.to_owned(), name.to_owned());
+        self
+    }
+
+    /// Gives the organization `id` a verified domain, as its IT admin verifying it in the Admin
+    /// Portal would. Directory Sync links a directory's user to an existing account only on one.
+    ///
+    /// ```no_run
+    /// let workos = laravel_workos::fake().organization("org_01", "Acme").verified_domain("org_01", "acme.com");
+    /// ```
+    pub fn verified_domain(self, id: &str, domain: &str) -> Self {
+        lock(&self.state.store.domains).push((id.to_owned(), domain.to_owned()));
         self
     }
 
@@ -567,6 +579,8 @@ struct Store {
     all_revoked: AtomicBool,
     outage: AtomicBool,
     organizations: Mutex<HashMap<String, String>>,
+    /// Each verified domain, with its organization's id.
+    domains: Mutex<Vec<(String, String)>>,
     requests: Mutex<Vec<FakeRequest>>,
     next: AtomicU64,
 }
@@ -679,13 +693,29 @@ impl Store {
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| id.to_owned());
+                let domains: Vec<Value> = lock(&self.domains)
+                    .iter()
+                    .filter(|(organization, _)| organization == id)
+                    .map(|(_, domain)| {
+                        json!({
+                            "object": "organization_domain",
+                            "id": format!("org_domain_{domain}"),
+                            "organization_id": id,
+                            "domain": domain,
+                            "state": "verified",
+                            "verification_strategy": "manual",
+                            "created_at": "2026-01-01T00:00:00.000Z",
+                            "updated_at": "2026-01-01T00:00:00.000Z",
+                        })
+                    })
+                    .collect();
                 (
                     StatusCode::OK,
                     json!({
                         "object": "organization",
                         "id": id,
                         "name": name,
-                        "domains": [],
+                        "domains": domains,
                         "metadata": {},
                         "created_at": "2026-01-01T00:00:00.000Z",
                         "updated_at": "2026-01-01T00:00:00.000Z",

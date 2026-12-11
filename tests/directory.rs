@@ -1,5 +1,6 @@
 //! Directory Sync: users provisioned and deprovisioned from directory events, idempotently and
-//! in any order, keeping local users unless the provider says to delete the ones it made.
+//! in any order, linked to existing accounts only on their organization's verified domains, and
+//! kept unless the provider says to delete the ones it made.
 
 mod common;
 
@@ -15,6 +16,14 @@ fn directory_user(id: &str, email: &str, updated_at: &str) -> Value {
         fixture("dsync.user.created")["data"].clone(),
         json!({ "id": id, "email": email, "updated_at": updated_at }),
     )
+}
+
+/// The WorkOS organization the fixtures' directory belongs to, Foo Corp.
+fn foo_corp() -> String {
+    fixture("dsync.user.created")["data"]["organization_id"]
+        .as_str()
+        .expect("the fixture names its organization")
+        .to_owned()
 }
 
 async fn user_named(cluster: &common::Cluster, email: &str) -> Option<User> {
@@ -175,7 +184,10 @@ async fn deprovisioning_keeps_the_local_user_by_default() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn told_to_it_deletes_the_users_the_directory_made_and_keeps_the_others() {
     let cluster = cluster_with(1, |_| provider().delete_deprovisioned_users()).await;
-    let workos = cluster.fake(0).await;
+    let workos = cluster
+        .fake(0)
+        .await
+        .verified_domain(&foo_corp(), "example.com");
     // Taylor had an account before her directory linked it.
     cluster
         .run(async || {
@@ -222,6 +234,81 @@ async fn told_to_it_deletes_the_users_the_directory_made_and_keeps_the_others() 
         user_named(&cluster, "taylor@example.com").await.is_some(),
         "Taylor's account was hers already"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn existing_accounts_are_linked_only_on_the_organizations_verified_domains() {
+    let cluster = cluster(1).await;
+    let workos = cluster
+        .fake(0)
+        .await
+        .verified_domain(&foo_corp(), "foo-corp.com");
+    let events = cluster
+        .run(async || event::fake().only::<DirectoryUserCreated>())
+        .await;
+    // Veda's account is on Foo Corp's verified domain; Dana's, at another company, isn't.
+    let (veda, dana) = cluster
+        .run(async || {
+            let veda = create!(User {
+                name: "Veda",
+                email: "veda@foo-corp.com"
+            });
+            let dana = create!(User {
+                name: "Dana",
+                email: "dana@other.example"
+            });
+            (veda.await.unwrap(), dana.await.unwrap())
+        })
+        .await;
+
+    for (id, email) in [
+        ("directory_user_01", "veda@foo-corp.com"),
+        ("directory_user_02", "dana@other.example"),
+        ("directory_user_03", "new@other.example"),
+    ] {
+        let created = directory_user(id, email, "2021-06-25T10:00:00.000Z");
+        workos
+            .webhook("dsync.user.created", created)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    }
+
+    events.assert_dispatched_where::<DirectoryUserCreated>(|event| {
+        event.directory_user.id == "directory_user_01" && event.user_id == Some(veda.id)
+    });
+    // Foo Corp's directory lists Dana's address, but can't bring her account into Foo Corp.
+    events.assert_dispatched_where::<DirectoryUserCreated>(|event| {
+        event.directory_user.id == "directory_user_02" && event.user_id.is_none()
+    });
+    let untouched = cluster
+        .run(async || User::query().find(dana.id).await.unwrap().unwrap())
+        .await;
+    assert_eq!(
+        (untouched.name.as_str(), untouched.email_verified_at),
+        ("Dana", None)
+    );
+    // An address outside the domains that nobody has is the directory's new account.
+    assert!(user_named(&cluster, "new@other.example").await.is_some());
+    #[cfg(feature = "organizations")]
+    {
+        use laravel_organization::{HasOrganizations, Organization};
+        use laravel_workos::WorkOSOrganization;
+
+        let members = cluster
+            .run(async || {
+                let foo = Organization::find_by_workos_id(&foo_corp())
+                    .await
+                    .unwrap()
+                    .expect("Foo Corp is linked");
+                (
+                    veda.is_member_of(&foo).await.unwrap(),
+                    dana.is_member_of(&foo).await.unwrap(),
+                )
+            })
+            .await;
+        assert_eq!(members, (true, false), "Dana isn't added to Foo Corp");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

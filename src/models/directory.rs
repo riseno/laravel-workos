@@ -6,10 +6,10 @@
 
 use laravel::db::{self, col, values};
 use laravel::time::Timestamp;
-use workos::{DirectoryGroup, DirectoryUser, DsyncUserUpdatedData};
+use workos::{DirectoryGroup, DirectoryUser, DsyncUserUpdatedData, OrganizationDomainState};
 
-use crate::Profile;
 use crate::service_provider::{Provisioning, Users};
+use crate::{Profile, WorkOS};
 
 const USERS: &str = "workos_directory_users";
 const GROUPS: &str = "workos_directory_group_users";
@@ -99,15 +99,19 @@ pub(crate) async fn sync_user(person: &Person<'_>) -> laravel::Result<Option<i64
             .await?;
     }
     if person.state == "active" {
-        provision(person, user_id).await.map(Some)
+        provision(person, user_id).await
     } else {
         deprovision(person.id, person.organization_id, user_id).await?;
         Ok(user_id)
     }
 }
 
-/// Makes or updates the local user, and their membership with their groups' role.
-async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result<i64> {
+/// Makes or updates the local user, and their membership with their groups' role. An account that
+/// has their email already is theirs only when the organization's directory linked it before, or
+/// the email is on one of the organization's verified domains; otherwise one customer's directory
+/// could bring another company's user into its organization, so the account is left alone, and
+/// the person keeps the local user they had, if any.
+async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result<Option<i64>> {
     let Some(profile) = Profile::from_directory(person.email, person.first_name, person.last_name)
     else {
         return Err(laravel::Error::msg(format!(
@@ -116,12 +120,19 @@ async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result
         )));
     };
     let users = laravel::resolve::<Users>().await?;
-    let existed = match user_id {
-        Some(_) => true,
-        None => (users.find_by_email)(profile.email.clone())
-            .await?
-            .is_some(),
-    };
+    let account = (users.find_by_email)(profile.email.clone()).await?;
+    if let Some(account) = account
+        && !linked_by(person.organization_id, account).await?
+        && !on_verified_domain(person.organization_id, &profile.email).await?
+    {
+        tracing::warn!(
+            directory_user = person.id,
+            organization = person.organization_id,
+            "a directory lists an email an account here has, outside its organization's verified domains, so the account isn't linked: verify the email's domain for the organization in WorkOS to link it"
+        );
+        return Ok(user_id);
+    }
+    let existed = user_id.is_some() || account.is_some();
     let user_id = (users.sync)(profile).await?;
     db::table(USERS)
         .filter(col("id").eq(person.id))
@@ -133,7 +144,34 @@ async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result
         .await?;
     #[cfg(feature = "organizations")]
     assign_role(person.id, person.organization_id, user_id).await?;
-    Ok(user_id)
+    Ok(Some(user_id))
+}
+
+/// Whether a directory of the WorkOS organization made or linked the local user `user_id`.
+async fn linked_by(organization_id: &str, user_id: i64) -> laravel::Result<bool> {
+    db::table(USERS)
+        .filter(col("organization_id").eq(organization_id) & col("user_id").eq(user_id))
+        .exists()
+        .await
+}
+
+/// Whether `email`'s domain is one the WorkOS organization verified, which proves it controls the
+/// domain's mailboxes.
+async fn on_verified_domain(organization_id: &str, email: &str) -> laravel::Result<bool> {
+    let Some((_, domain)) = email.rsplit_once('@') else {
+        return Ok(false);
+    };
+    let organization = WorkOS::current()
+        .await?
+        .organization(organization_id)
+        .await?;
+    Ok(organization.domains.iter().any(|verified| {
+        verified.domain.eq_ignore_ascii_case(domain)
+            && matches!(
+                verified.state,
+                Some(OrganizationDomainState::Verified | OrganizationDomainState::LegacyVerified)
+            )
+    }))
 }
 
 /// Takes the person out of the directory's organization, and deletes the local user when the

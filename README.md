@@ -2,8 +2,8 @@
 
 [WorkOS](https://workos.com) for [Laravel Rust](https://laravel.com/rust): AuthKit sign-in with
 sessions checked against WorkOS's keys and refreshed for you, SSO, Directory Sync, webhooks that
-are verified and processed once across servers, the Admin Portal, and a fake for your tests. With
-the `organizations` feature, WorkOS's organizations, memberships and roles are
+are verified, stored once and retried across servers, the Admin Portal, and a fake for your
+tests. With the `organizations` feature, WorkOS's organizations, memberships and roles are
 [laravel-organization](https://github.com/riseno/laravel-organization)'s.
 
 ## At a glance
@@ -28,7 +28,7 @@ pub async fn dashboard(workos: WorkOSSession) -> String {
     format!("{} in {:?} as {:?}", workos.user.email, workos.organization_id, workos.role)
 }
 
-// POST /workos/webhook: verified, stored once by event id, processed once on the queue.
+// POST /workos/webhook: verified, stored once by event id, processed on the queue.
 #[listener]
 pub async fn joined(event: Event<laravel_workos::MembershipCreated>) { /* .. */ }
 
@@ -237,6 +237,27 @@ assert_eq!(acme.workos_id().await?.as_deref(), Some("org_01HXYZ"));
   role; with nobody left it's trashed, and someone joining later brings it back as its owner.
   `organization.updated` renames it, and `organization.deleted` trashes it.
 
+To choose the owner yourself, give the provider `choose_owner_using`. It's asked each time an
+organization needs an owner: when it's made or brought back, with `members` the person joining, and
+when its owner leaves, with the ones who stay. Return a user's key, a member or not, or `None` for
+the package's choice:
+
+```rust,no_run
+# #[laravel::model::model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+# impl laravel_workos::HasWorkOSId for User {}
+# #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
+# #[cfg(feature = "organizations")] {
+// The user WorkOS's metadata names owns the organization, else the package's choice.
+let provider = laravel_workos::WorkOSServiceProvider::<User>::new()
+    .choose_owner_using(|organization, _members| async move {
+        let Some(email) = organization.metadata.get("owner") else {
+            return Ok(None);
+        };
+        Ok(User::first_where(User::email.eq(email)).await?.map(|user| user.id))
+    });
+# }
+```
+
 ## Directory Sync
 
 ```rust,no_run
@@ -255,6 +276,13 @@ let provider = laravel_workos::WorkOSServiceProvider::<User>::new()
   `organizations` their membership of the directory's organization, with the role of their first
   mapped group, else `member`. `dsync.group.user_added`, `user_removed`, `updated` and `deleted`
   keep their groups, and so their role, in step.
+- An account that has their email already is linked only when the email is on one of the
+  organization's verified domains, or the organization's directory linked it before. Otherwise one
+  customer's directory could bring another company's user into its organization: the account is
+  left alone, with a warning, and the event's `user_id` is `None`. Verify the domain on the WorkOS
+  dashboard, or have the customer do it with `admin_portal(..).domain_verification()`. An address
+  nobody has is a new account, the directory's. AuthKit sign-ins still link by the email WorkOS
+  verified.
 - A user who is suspended, inactive or deleted, or whose directory is deleted, is deprovisioned:
   they leave the organization, and the local user stays. With `delete_deprovisioned_users()`, a
   user the directory made is deleted; one who had an account before is kept.
@@ -302,8 +330,10 @@ pub async fn welcome(event: Event<laravel_workos::UserCreated>) -> laravel::Resu
   `DirectoryUserAddedToGroup`, `DirectoryUserRemovedFromGroup`, `SessionCreated`, `SessionRevoked`,
   each with the event id, the SDK's typed data and the local `user_id`; and `WebhookReceived`,
   every event as the SDK's `EventSchema`, for the ones without a type.
-- An event reaches each listener once. Queue a listener that must not be lost: one that fails
-  inline is reported, and the event isn't processed again.
+- Listeners run at least once, as with Laravel's webhook packages: when one fails, the job fails,
+  and its retry processes the event again and runs its listeners again. Every event carries
+  WorkOS's `event_id` (`WebhookReceived` its `event.id`), the same on every retry, so a listener
+  that must act once can remember it.
 - `workos:prune`, daily, deletes processed events after `WORKOS_PRUNE_AFTER_DAYS` (30).
 
 ## Calling WorkOS yourself
@@ -351,9 +381,10 @@ async fn members_see_their_organization(app: Application) {
 
 - `laravel_workos::fake()` makes the application's WorkOS answer from memory until the handle is
   dropped: sign-ins, refreshes, revocations, organizations (`.organization("org_01", "Acme")`
-  names one) and portal links. Its access tokens are signed by a key of its own and checked against
-  its JWKS, so the real verification runs, and its code exchange checks PKCE as WorkOS does.
-  Nothing reaches the network.
+  names one, `.verified_domain("org_01", "acme.com")` verifies a domain of it) and portal links.
+  Its access tokens are signed by a key of its own and checked against its JWKS, so the real
+  verification runs, and its code exchange checks PKCE as WorkOS does. Nothing reaches the
+  network.
 - `sign_in` drives `/login` and `/authenticate` as a browser would. `webhook(..).send(&app)` posts
   a signed delivery; `.id("event_01")` delivers one event twice.
 - Access tokens expire by the application's clock: `app.travel(10.minutes())` makes the next
@@ -370,9 +401,10 @@ async fn members_see_their_organization(app: Application) {
   once get the same new tokens from AuthKit's 30-second replay grace.
 - A webhook is stored once by its id, and marked processed in its processing's transaction, so
   however many deliveries and workers, it's processed once: `tests/multi_server.rs` delivers each
-  of 20 events twice to each of two servers at once.
+  of 20 events twice to each of two servers at once. A listener that fails marks it unprocessed
+  again, and the next try, on whichever server, processes it.
 - A new organization is made once: its link's insert waits for another server's to commit, then
-  finds it.
+  finds it. The tests sign two people into each of ten new organizations on two servers at once.
 
 ## Security
 
@@ -384,7 +416,8 @@ async fn members_see_their_organization(app: Application) {
   are sealed at rest and never logged; errors from WorkOS carry its message and request id, never
   the request.
 - A WorkOS user is linked to an existing account only by a verified email, and never to an account
-  linked to another WorkOS user.
+  linked to another WorkOS user. A directory's user is linked to one only on its organization's
+  verified domains.
 - Signing out revokes the WorkOS session.
 
 ## Configuration
@@ -406,6 +439,10 @@ async fn members_see_their_organization(app: Application) {
 - SSO goes through AuthKit; the standalone SSO API's flow isn't wrapped.
 - Rotating `APP_KEY` signs WorkOS users out, unless `WORKOS_COOKIE_PASSWORD` is set.
 - The default `sync_from_workos` writes the users table directly, so it dispatches no model events.
+- Listeners run after the processing commits, from memory: a worker killed in between loses their
+  run, as with any work after a commit.
+- SQLite has one writer: a sign-in that loses to other writes three times in a row fails with a
+  `500`, and the person signs in again. PostgreSQL and MySQL wait instead.
 
 ## License
 

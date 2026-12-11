@@ -1,8 +1,9 @@
-//! The Laravel events the webhooks become. Each is dispatched once per WorkOS event, after the
-//! package has synced what it changes, from the transaction that marks the event processed, so a
-//! listener runs once the change is committed. A listener that must not be lost should be queued
-//! (`#[listener(queued)]`): a failing one that isn't is reported, and the event isn't delivered
-//! again.
+//! The Laravel events the webhooks become, dispatched after the package has synced what each
+//! WorkOS event changes, from the transaction that marks the event processed, so a listener runs
+//! once the change is committed. Listeners run at least once: when one fails, the event is
+//! processed again on the job's retry, and its listeners run again, as Laravel's webhook packages
+//! do. Every event carries WorkOS's `event_id` (`WebhookReceived` its `event.id`), the same on
+//! every retry, for a listener that must act once to remember.
 
 use laravel::event::Event;
 use laravel::queue::Queueable;

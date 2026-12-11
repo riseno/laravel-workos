@@ -113,6 +113,16 @@ impl WorkOS {
         Ok(self.client.get_or_init(|| client).clone())
     }
 
+    /// The WorkOS organization `id`, as WorkOS has it now.
+    pub(crate) async fn organization(&self, id: &str) -> laravel::Result<workos::Organization> {
+        Ok(self
+            .client()?
+            .organizations()
+            .get_organization(id)
+            .await
+            .map_err(|error| Error::from_sdk("read the organization", &error))?)
+    }
+
     /// The password the WorkOS sessions are sealed with.
     pub(crate) fn cookie_password(&self) -> Result<&str, Error> {
         self.cookie_password

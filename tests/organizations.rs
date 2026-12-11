@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{User, cluster, fixture, with};
+use common::{User, cluster, cluster_with, fixture, provider, with};
 use laravel_organization::{HasOrganizations, Organization, Role};
 use laravel_workos::{FakeUser, WorkOSOrganization};
 use serde_json::{Value, json};
@@ -258,6 +258,99 @@ async fn an_owner_who_leaves_hands_over_and_an_empty_organization_is_trashed() {
     let fox = user(&cluster, "user_fox").await;
     assert!(!acme.trashed());
     assert_eq!(acme.owner_id, fox.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_application_can_choose_who_owns_an_organization() {
+    // Support owns `org_managed`; elsewhere, an owner who leaves hands over to a member, where the
+    // package would choose the admin.
+    let cluster = cluster_with(1, |_| {
+        provider().choose_owner_using(|organization, members| async move {
+            if organization.id == "org_managed" {
+                let support = User::first_where(User::email.eq("support@example.com")).await?;
+                return Ok(support.map(|user| user.id));
+            }
+            Ok(members
+                .iter()
+                .find(|member| member.role == Role::Member)
+                .map(|member| member.user_id))
+        })
+    })
+    .await;
+    let workos = cluster
+        .fake(0)
+        .await
+        .organization("org_01", "Acme")
+        .organization("org_managed", "Managed");
+    let support = cluster
+        .run(async || {
+            laravel::model::create!(User {
+                name: "Support",
+                email: "support@example.com"
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+
+    // Made for the first member to sign in, the managed organization is Support's, and she's an
+    // admin in it.
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_eve").organization("org_managed", "admin"),
+        )
+        .await
+        .assert_redirect_to("/");
+    let managed = organization(&cluster, "org_managed").await;
+    let eve = user(&cluster, "user_eve").await;
+    assert_eq!(managed.owner_id, support.id);
+    assert_eq!(role_of(&cluster, &eve, &managed).await, Some(Role::Admin));
+
+    for (user, role) in [
+        ("user_dana", "member"),
+        ("user_fox", "member"),
+        ("user_ada", "admin"),
+    ] {
+        workos
+            .sign_in(
+                cluster.app(),
+                FakeUser::new(user).organization("org_01", role),
+            )
+            .await
+            .assert_redirect_to("/");
+    }
+    let gone = membership("user_dana", "member", "active", "2030-01-01T11:00:00.000Z");
+    workos
+        .webhook("organization_membership.deleted", gone)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let acme = organization(&cluster, "org_01").await;
+    let fox = user(&cluster, "user_fox").await;
+    assert_eq!(acme.owner_id, fox.id, "the application chose Fox");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_chosen_without_a_user_fails_with_what_to_return() {
+    let cluster = cluster_with(1, |_| {
+        provider().choose_owner_using(|_, _| async { Ok(Some(404)) })
+    })
+    .await;
+    let workos = cluster.fake(0).await;
+
+    let response = workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_dana").organization("org_01", "admin"),
+        )
+        .await;
+    response.assert_server_error();
+    let error = response
+        .error()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(error.contains("return an existing user's key"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

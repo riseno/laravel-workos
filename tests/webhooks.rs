@@ -1,9 +1,9 @@
 //! The webhook route: verified, stored once by event id, queued, processed once, and turned into
-//! Laravel events, with retries that are safe.
+//! Laravel events whose listeners run again on a retry.
 
 mod common;
 
-use common::{User, WEBHOOK_SECRET, cluster, fixture, times_processed};
+use common::{FLAKY_EMAIL, User, WEBHOOK_SECRET, cluster, fixture, flaky_runs, times_processed};
 use laravel::db::{self, col};
 use laravel::event;
 use laravel::model::create;
@@ -323,4 +323,48 @@ async fn a_failure_keeps_the_event_with_its_error_and_a_retry_processes_it() {
     );
     let rows = stored(&cluster).await;
     assert!(rows[0].1.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_that_fails_runs_again_on_the_retry() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+
+    // The processing commits, then a listener fails: the job fails, and the event is left to
+    // process again, with the listener's reason.
+    workos
+        .webhook("user.created", FakeUser::new("user_01").email(FLAKY_EMAIL))
+        .id("event_04")
+        .send(cluster.app())
+        .await
+        .assert_server_error();
+    let rows = stored(&cluster).await;
+    assert!(rows[0].1.is_none(), "it isn't processed");
+    assert!(
+        rows[0]
+            .2
+            .as_deref()
+            .is_some_and(|error| error.contains("fails its first run")),
+        "{:?}",
+        rows[0].2
+    );
+    assert_eq!(flaky_runs("event_04"), 1);
+
+    // The queue's retry processes it again: the listener runs again and succeeds, and the
+    // listeners after it run.
+    cluster
+        .app()
+        .job(ProcessWebhook {
+            id: "event_04".to_owned(),
+        })
+        .await
+        .assert_succeeded();
+    assert_eq!(flaky_runs("event_04"), 2);
+    assert_eq!(
+        cluster
+            .run(async || times_processed("event_04").await)
+            .await,
+        1
+    );
+    assert!(stored(&cluster).await[0].1.is_some(), "it's processed");
 }

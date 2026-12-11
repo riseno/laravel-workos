@@ -1,5 +1,7 @@
 use std::marker::PhantomData;
 use std::pin::Pin;
+#[cfg(feature = "organizations")]
+use std::sync::Arc;
 
 use laravel::auth::RedirectIfAuthenticated;
 use laravel::config::{Config, Env};
@@ -16,6 +18,14 @@ use crate::{
 laravel::db::migrations!(fn migrations = "database/migrations");
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + Send>>;
+
+/// The provider's `choose_owner_using`, which knows the user type.
+#[cfg(feature = "organizations")]
+pub(crate) type ChooseOwner = Arc<
+    dyn Fn(workos::Organization, Vec<laravel_organization::Member>) -> BoxFuture<Option<i64>>
+        + Send
+        + Sync,
+>;
 
 /// Registers WorkOS with the application's user type: the configuration, the `/login`,
 /// `/register`, `/authenticate`, `/logout` and `/workos/webhook` routes,
@@ -43,13 +53,15 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + Send>>;
 pub struct WorkOSServiceProvider<U> {
     #[cfg(feature = "organizations")]
     group_roles: Vec<(String, String)>,
+    #[cfg(feature = "organizations")]
+    choose_owner: Option<ChooseOwner>,
     delete_deprovisioned: bool,
     users: PhantomData<fn() -> U>,
 }
 
 impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
     /// The provider, with Directory Sync giving every provisioned member the `member` role and
-    /// keeping deprovisioned users.
+    /// keeping deprovisioned users, and the package choosing organizations' owners.
     ///
     /// ```no_run
     /// # use laravel::model::model;
@@ -63,6 +75,8 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
         Self {
             #[cfg(feature = "organizations")]
             group_roles: Vec::new(),
+            #[cfg(feature = "organizations")]
+            choose_owner: None,
             delete_deprovisioned: false,
             users: PhantomData,
         }
@@ -89,6 +103,57 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
     #[must_use]
     pub fn group_role(mut self, group: &str, role: &str) -> Self {
         self.group_roles.push((group.to_owned(), role.to_owned()));
+        self
+    }
+
+    /// Chooses who owns a WorkOS organization's laravel-organization `Organization`, with the
+    /// `organizations` feature, each time it needs an owner: when it's made, or brought back after
+    /// everyone left, with `members` the person joining; and when its owner leaves, with `members`
+    /// the ones who stay. Return a user's key, a member or not, or `None` for the package's
+    /// choice: the person joining, or the member with the highest role, and with nobody left the
+    /// organization is trashed.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_workos::HasWorkOSId for User {}
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// // The user WorkOS's metadata names owns the organization, else the package's choice.
+    /// let provider = laravel_workos::WorkOSServiceProvider::<User>::new()
+    ///     .choose_owner_using(|organization, _members| async move {
+    ///         let Some(email) = organization.metadata.get("owner") else {
+    ///             return Ok(None);
+    ///         };
+    ///         Ok(User::first_where(User::email.eq(email)).await?.map(|user| user.id))
+    ///     });
+    /// ```
+    ///
+    /// A key with no user is an [`Error::InvalidConfig`], which fails the sign-in or webhook.
+    #[cfg(feature = "organizations")]
+    #[must_use]
+    pub fn choose_owner_using<F, Fut>(mut self, choose: F) -> Self
+    where
+        F: Fn(workos::Organization, Vec<laravel_organization::Member>) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = laravel::Result<Option<i64>>> + Send + 'static,
+    {
+        self.choose_owner = Some(Arc::new(move |organization, members| {
+            let chosen = choose(organization, members);
+            Box::pin(async move {
+                let Some(key) = chosen.await? else {
+                    return Ok(None);
+                };
+                if find::<U>(key).await?.is_none() {
+                    return Err(Error::InvalidConfig(format!(
+                        "choose_owner_using chose the user {key}, who doesn't exist: return an existing user's key, or None for the package's choice"
+                    ))
+                    .into());
+                }
+                Ok(Some(key))
+            })
+        }));
         self
     }
 
@@ -127,6 +192,8 @@ impl<U: HasWorkOSId> ServiceProvider for WorkOSServiceProvider<U> {
         app.instance(Provisioning {
             #[cfg(feature = "organizations")]
             group_roles: self.group_roles.clone(),
+            #[cfg(feature = "organizations")]
+            choose_owner: self.choose_owner.clone(),
             delete_deprovisioned: self.delete_deprovisioned,
         });
         app.migrations().add(migrations());
@@ -202,11 +269,13 @@ impl<U: HasWorkOSId> ServiceProvider for WorkOSServiceProvider<U> {
     }
 }
 
-/// How Directory Sync provisions, from the provider's builder.
+/// How the package provisions users and organizations, from the provider's builder.
 pub(crate) struct Provisioning {
     /// Group names and the roles they give, in the order they decide.
     #[cfg(feature = "organizations")]
     pub(crate) group_roles: Vec<(String, String)>,
+    #[cfg(feature = "organizations")]
+    pub(crate) choose_owner: Option<ChooseOwner>,
     pub(crate) delete_deprovisioned: bool,
 }
 
@@ -218,9 +287,11 @@ pub(crate) struct Users {
     pub(crate) find_by_email: fn(String) -> BoxFuture<Option<i64>>,
     /// Deletes the user as `user.delete()` does, with its model events.
     pub(crate) delete: fn(i64) -> BoxFuture<()>,
-    /// Makes the user a member with the role, or takes them out with `None`.
+    /// Makes the user a member of the organization, which the WorkOS organization of the id is
+    /// linked to, with the role, or takes them out with `None`.
     #[cfg(feature = "organizations")]
     pub(crate) set_member: fn(
+        String,
         laravel_organization::Organization,
         i64,
         Option<laravel_organization::Role>,
@@ -253,23 +324,28 @@ impl Users {
                 })
             },
             #[cfg(feature = "organizations")]
-            set_member: |organization, key, role| {
-                Box::pin(set_member::<U>(organization, key, role))
+            set_member: |workos_id, organization, key, role| {
+                Box::pin(set_member::<U>(workos_id, organization, key, role))
             },
         }
     }
 }
 
-/// Makes the user a member of `organization` with `role`, or takes them out with `None`. An
-/// owner who leaves hands the organization to the member with the highest role, or, with nobody
-/// left, trashes it; joining a trashed one restores it, with the joiner as its owner.
+/// Makes the user a member of `organization`, which the WorkOS organization `workos_id` is linked
+/// to, with `role`, or takes them out with `None`. An owner who leaves hands the organization to
+/// the user `choose_owner_using` chooses, else the member with the highest role, or, with nobody,
+/// trashes it; joining a trashed one restores it, with the chosen user, else the joiner, as its
+/// owner.
 #[cfg(feature = "organizations")]
 async fn set_member<U: HasWorkOSId>(
+    workos_id: String,
     mut organization: laravel_organization::Organization,
     key: i64,
     role: Option<laravel_organization::Role>,
 ) -> laravel::Result<()> {
-    use laravel_organization::{OrganizationConfig, Role, Tenant as _};
+    use laravel_organization::{Member, OrganizationConfig, Role, Tenant as _};
+
+    use crate::models::organization::{chosen_owner, joining};
 
     let Some(user) = find::<U>(key).await? else {
         return Ok(());
@@ -281,6 +357,12 @@ async fn set_member<U: HasWorkOSId>(
             }
             return Ok(());
         }
+        let staying: Vec<Member> = organization
+            .members()
+            .await?
+            .into_iter()
+            .filter(|member| member.user_id != key)
+            .collect();
         let roles = laravel::config()
             .section::<OrganizationConfig>()
             .roles
@@ -291,16 +373,17 @@ async fn set_member<U: HasWorkOSId>(
                 .position(|known| known == role)
                 .unwrap_or(usize::MAX)
         };
-        let heir = organization
-            .members()
-            .await?
-            .into_iter()
-            .filter(|member| member.user_id != key && member.role != Role::Owner)
-            .min_by_key(|member| rank(&member.role));
+        let chosen = chosen_owner(&workos_id, staying.clone()).await?;
+        let heir = match chosen.filter(|chosen| *chosen != key) {
+            Some(heir) => Some(heir),
+            None => staying
+                .iter()
+                .min_by_key(|member| rank(&member.role))
+                .map(|member| member.user_id),
+        };
         match heir {
             Some(heir) => {
-                if let Some(heir) = find::<U>(heir.user_id).await? {
-                    organization.transfer_ownership(&heir).await?;
+                if hand_over::<U>(&mut organization, heir).await? {
                     organization.remove_member(&user).await?;
                 }
             }
@@ -311,12 +394,17 @@ async fn set_member<U: HasWorkOSId>(
     if organization.trashed() {
         organization.restore().await?;
         if !user.owns(&organization) {
-            let previous = find::<U>(organization.owner_id).await?;
+            let previous = organization.owner_id;
             if !user.is_member_of(&organization).await? {
                 organization.add_member(&user, role).await?;
             }
-            organization.transfer_ownership(&user).await?;
-            if let Some(previous) = previous {
+            let owner = chosen_owner(&workos_id, vec![joining(key, role)])
+                .await?
+                .unwrap_or(key);
+            hand_over::<U>(&mut organization, owner).await?;
+            if owner != previous
+                && let Some(previous) = find::<U>(previous).await?
+            {
                 organization.remove_member(&previous).await?;
             }
         }
@@ -335,4 +423,27 @@ async fn set_member<U: HasWorkOSId>(
         }
     }
     Ok(())
+}
+
+/// Makes the user `key` the organization's owner, as a member first if they aren't one; `false`
+/// when they have no user.
+#[cfg(feature = "organizations")]
+async fn hand_over<U: HasWorkOSId>(
+    organization: &mut laravel_organization::Organization,
+    key: i64,
+) -> laravel::Result<bool> {
+    use laravel_organization::Tenant as _;
+
+    let Some(owner) = find::<U>(key).await? else {
+        return Ok(false);
+    };
+    if !owner.owns(organization) {
+        if !owner.is_member_of(organization).await? {
+            organization
+                .add_member(&owner, crate::models::organization::role_named("member"))
+                .await?;
+        }
+        organization.transfer_ownership(&owner).await?;
+    }
+    Ok(true)
 }

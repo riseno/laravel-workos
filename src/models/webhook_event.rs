@@ -57,11 +57,17 @@ pub(crate) async fn claim(id: &str) -> laravel::Result<Option<String>> {
         .await
 }
 
-/// Keeps why processing the event `id` failed, for whoever looks at it.
-pub(crate) async fn failed(id: &str, error: &str) -> laravel::Result<()> {
+/// Keeps why processing the event `id` failed, for whoever looks at it. `committed` says the
+/// processing committed and a listener failed after it; the event is marked unprocessed again, so
+/// the retry processes it and runs its listeners again.
+pub(crate) async fn failed(id: &str, error: &str, committed: bool) -> laravel::Result<()> {
     db::table(TABLE)
         .filter(col("id").eq(id))
-        .update(values! { last_error: error })
+        .update(if committed {
+            values! { processed_at: None::<Timestamp>, last_error: error }
+        } else {
+            values! { last_error: error }
+        })
         .await?;
     Ok(())
 }

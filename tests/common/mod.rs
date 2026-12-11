@@ -1,13 +1,16 @@
 //! The tests' application: a user model with `HasWorkOSId`, a dashboard behind `Authenticate`,
-//! and a listener that records each webhook it sees. Several instances share one database the way
-//! separate servers do: each `Application` has its own pool, container, sessions and clock, and
-//! the database is the only thing they share. Every test gets a database of its own, migrated for
-//! real: SQLite in a file, or one on the server `TEST_DATABASE_URL` names, as CI's PostgreSQL and
-//! MySQL jobs do, created for the test and dropped afterwards. No test reaches the network:
-//! `laravel_workos::fake()` answers for WorkOS.
+//! a listener that records each webhook it sees, and one that fails its first run for
+//! [`FLAKY_EMAIL`]. Several instances share one database the way separate servers do: each
+//! `Application` has its own pool, container, sessions and clock, and the database is the only
+//! thing they share. Every test gets a database of its own, migrated for real: SQLite in a file,
+//! or one on the server `TEST_DATABASE_URL` names, as CI's PostgreSQL and MySQL jobs do, created
+//! for the test and dropped afterwards. No test reaches the network: `laravel_workos::fake()`
+//! answers for WorkOS.
 
 #![allow(dead_code, reason = "each test file uses some of these")]
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken};
@@ -20,7 +23,7 @@ use laravel::model::{self, model};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_workos::{
-    HasWorkOSId, WebhookReceived, WorkOSFake, WorkOSServiceProvider, WorkOSSession,
+    HasWorkOSId, UserCreated, WebhookReceived, WorkOSFake, WorkOSServiceProvider, WorkOSSession,
 };
 use serde_json::{Value, json};
 
@@ -28,6 +31,16 @@ laravel::db::migrations!(fn migrations = "tests/migrations");
 
 /// The secret the tests' webhooks are signed with.
 pub const WEBHOOK_SECRET: &str = "whsec_test_secret";
+
+/// A `UserCreated` for this address reaches a listener that fails its first run for each event,
+/// as one whose mail server is down would; [`flaky_runs`] counts its runs.
+pub const FLAKY_EMAIL: &str = "flaky@example.com";
+static FLAKY_RUNS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+
+/// How many times the flaky listener ran for the event `id`, on any instance.
+pub fn flaky_runs(id: &str) -> u32 {
+    FLAKY_RUNS.lock().unwrap().get(id).copied().unwrap_or(0)
+}
 
 /// The key every instance seals sessions with, as servers of one application share one.
 pub const COOKIE_PASSWORD: &str =
@@ -237,6 +250,23 @@ pub fn configure(
                     })
                     .await?;
                 Ok::<_, laravel::Error>(())
+            });
+            events.listen(|event: Event<UserCreated>| async move {
+                if event.user.email != FLAKY_EMAIL {
+                    return Ok(());
+                }
+                let runs = {
+                    let mut runs = FLAKY_RUNS.lock().unwrap();
+                    let runs = runs.entry(event.event_id.clone()).or_default();
+                    *runs += 1;
+                    *runs
+                };
+                if runs == 1 {
+                    return Err(laravel::Error::msg(
+                        "the flaky listener fails its first run",
+                    ));
+                }
+                Ok(())
             });
         })
 }
