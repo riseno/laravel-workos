@@ -1,13 +1,14 @@
 //! Directory Sync: users provisioned and deprovisioned from directory events, idempotently and
-//! in any order, made or linked only on their organization's verified domains, and kept unless
-//! the provider says to delete the ones it made.
+//! in any order, made or linked only on their organization's verified domains, updated through
+//! that link after, and kept unless the provider says to delete the ones it made.
 
 mod common;
 
 use common::{User, cluster, cluster_with, fixture, provider, with};
-use laravel::db::{self, col};
+use laravel::db::{self, col, values};
 use laravel::event;
 use laravel::model::create;
+use laravel::time::Timestamp;
 use laravel_workos::{DirectoryUserCreated, DirectoryUserDeleted};
 use serde_json::{Value, json};
 
@@ -322,6 +323,140 @@ async fn existing_accounts_are_linked_only_on_the_organizations_verified_domains
             .await;
         assert_eq!(members, (true, false), "Dana isn't added to Foo Corp");
     }
+}
+
+/// Clears the account's `email_verified_at`, as an unverified address change and back does, or
+/// the application.
+async fn unverify(cluster: &common::Cluster, id: i64) {
+    cluster
+        .run(async || {
+            db::table("users")
+                .filter(col("id").eq(id))
+                .update(values! { email_verified_at: None::<Timestamp> })
+                .await
+                .unwrap()
+        })
+        .await;
+}
+
+// The rules on verified domains and addresses are for making a link: once Lela's directory made
+// her account, it updates and deprovisions it through that link, whatever its verification is
+// now, as laravel-scim does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_updates_the_account_it_linked_through_that_link() {
+    let cluster = cluster_with(1, |_| provider().delete_deprovisioned_users()).await;
+    let workos = fake(&cluster).await;
+    let send = async |event: &str, data: Value| {
+        workos
+            .webhook(event, data)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    };
+    let find = async |id: i64| {
+        cluster
+            .run(async || User::query().find(id).await.unwrap())
+            .await
+    };
+    send(
+        "dsync.user.created",
+        directory_user(
+            "directory_user_01",
+            "lela@example.com",
+            "2021-06-25T10:00:00.000Z",
+        ),
+    )
+    .await;
+    let lela = user_named(&cluster, "lela@example.com").await.unwrap();
+
+    unverify(&cluster, lela.id).await;
+    let renamed = with(
+        directory_user(
+            "directory_user_01",
+            "lela@example.com",
+            "2021-06-26T10:00:00.000Z",
+        ),
+        json!({ "first_name": "Lela", "last_name": "Block-Smith" }),
+    );
+    send("dsync.user.updated", renamed).await;
+    let updated = find(lela.id).await.unwrap();
+    assert_eq!(updated.name, "Lela Block-Smith");
+    assert!(
+        updated.email_verified_at.is_some(),
+        "on Foo Corp's verified domain, her directory vouches for her address"
+    );
+
+    // An update that keeps a verified address doesn't ask WorkOS about the domain, so it applies
+    // during an outage.
+    workos.outage();
+    let renamed = with(
+        directory_user(
+            "directory_user_01",
+            "lela@example.com",
+            "2021-06-26T11:00:00.000Z",
+        ),
+        json!({ "first_name": "Lela", "last_name": "Block" }),
+    );
+    send("dsync.user.updated", renamed).await;
+    workos.recover();
+    assert_eq!(find(lela.id).await.unwrap().name, "Lela Block");
+
+    // A new address changes her account, rather than making another one.
+    send(
+        "dsync.user.updated",
+        directory_user(
+            "directory_user_01",
+            "lela.block@example.com",
+            "2021-06-27T10:00:00.000Z",
+        ),
+    )
+    .await;
+    assert_eq!(find(lela.id).await.unwrap().email, "lela.block@example.com");
+    assert_eq!(
+        cluster
+            .run(async || User::query().count().await.unwrap())
+            .await,
+        1
+    );
+
+    // An address another account has isn't applied, or every event about her would fail.
+    let taylor = cluster
+        .run(async || {
+            create!(User {
+                name: "Taylor",
+                email: "taylor@example.com"
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+    let taken = with(
+        directory_user(
+            "directory_user_01",
+            "taylor@example.com",
+            "2021-06-27T11:00:00.000Z",
+        ),
+        json!({ "first_name": "Lela", "last_name": "Taylor" }),
+    );
+    send("dsync.user.updated", taken).await;
+    let kept = find(lela.id).await.unwrap();
+    assert_eq!(
+        (kept.email.as_str(), kept.name.as_str()),
+        ("lela.block@example.com", "Lela Taylor")
+    );
+    assert_eq!(find(taylor.id).await.unwrap().name, "Taylor");
+
+    // Deleted from the directory, her verification cleared again: the account it made goes.
+    unverify(&cluster, lela.id).await;
+    let deleted = with(
+        fixture("dsync.user.deleted")["data"].clone(),
+        json!({ "id": "directory_user_01", "email": "lela.block@example.com", "updated_at": "2021-06-28T10:00:00.000Z" }),
+    );
+    send("dsync.user.deleted", deleted).await;
+    assert!(
+        find(lela.id).await.is_none(),
+        "her directory made her account"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

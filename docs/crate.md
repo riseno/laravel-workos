@@ -314,9 +314,9 @@ let provider = laravel_workos::WorkOSServiceProvider::<User>::new()
 ```
 
 - Directory Sync runs on webhooks: `dsync.user.created` and `dsync.user.updated` provision the
-  local user, by email, and with `organizations` their membership of the directory's
-  organization. `dsync.group.user_added`, `user_removed`, `updated` and `deleted` keep their
-  groups in step.
+  local user, by email the first time and through that link after, and with `organizations`
+  their membership of the directory's organization. `dsync.group.user_added`, `user_removed`,
+  `updated` and `deleted` keep their groups in step.
 - With `group_role` mappings, the directory decides the roles of the people it provisions: the
   role of the first mapping that names one of their groups, whatever its case, else `member`,
   however they sign in. Without mappings, they join as `member` and the directory never changes
@@ -329,6 +329,11 @@ let provider = laravel_workos::WorkOSServiceProvider::<User>::new()
   `None`. Verify the domain on the WorkOS dashboard, or have the customer's admin do it with
   `admin_portal(&workos).domain_verification()`. An existing account is linked only when its own
   address is verified, too, and a directory verifies only addresses on those domains.
+- Once linked, an account is updated and deprovisioned through its link, whatever its
+  verification is now, as with laravel-scim, so a new address changes it rather than making
+  another one. A new address outside the organization's verified domains isn't applied, so the
+  directory can't give an account it made another company's address, and neither is one another
+  account here has: there's a warning, and the rest of the update applies.
 - A user who is suspended, inactive or deleted, or whose directory is deleted, is deprovisioned:
   they leave the organization, and the local user stays. With `delete_deprovisioned_users()`, a
   user the directory made is deleted, unless they own or belong to another organization, which a
@@ -496,8 +501,9 @@ async fn members_see_their_organization(app: Application) {
 - A WorkOS user is linked to an existing account only by a verified email, of an account whose
   own address is verified, and never to an account linked to another WorkOS user. Addresses are
   compared exactly, except for case, even on a database whose collation ignores accents. A
-  directory's user is made or linked only on its organization's verified domains, and a
-  directory deletes no user who owns or belongs to another organization.
+  directory's user is made or linked only on its organization's verified domains, a directory
+  never moves an account it linked to an address outside them, and it deletes no user who owns
+  or belongs to another organization.
 - The package chooses the account and writes its link and verification itself, so your own
   `create_from_workos` and `update_from_workos` can't link an account it wouldn't.
 - An address WorkOS hasn't verified doesn't keep the verification of the one it replaces, and an

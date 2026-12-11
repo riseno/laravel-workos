@@ -59,6 +59,12 @@ The first version: WorkOS for Laravel Rust, on WorkOS's own SDK, the `workos` cr
   clock, the tolerance and a replay; a missing setting says where to find it; webhook data the
   SDK can't read names its field.
 - `choose_owner_using` takes the model's key, `u64` or `i64`, or a member's `user_id`.
+- Directory Sync updates and deprovisions an account it linked through that link, whatever its
+  verification is now, as laravel-scim does: an account whose `email_verified_at` was cleared no
+  longer fails every later event about it, and a directory's new address for someone changes
+  their account instead of making another. A new address outside the organization's verified
+  domains, or one another account has, isn't applied, with a warning, and the rest of the update
+  is.
 - The fake: `sign_in(..).with_cookies_from(&guest)` signs in from a guest's browser; membership
   webhooks sent through it change what the session's next refresh carries; `.signed_ago(..)` and
   `.signed_with(..)` make deliveries the route refuses; and `FakeMembership`,

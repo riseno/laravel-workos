@@ -1,12 +1,14 @@
 //! Several servers on one database: a webhook delivered to two of them at once is processed
 //! once, a listener that fails while two of them have its event runs again until it succeeds, two
-//! events about one new person, on two servers at once, make one user, and two sign-ins into one
-//! new organization make one, owned by the application's choice.
+//! events about one new person, on two servers at once, make one user, two about one linked person
+//! update their one account, and two sign-ins into one new organization make one, owned by the
+//! application's choice.
 
 mod common;
 
 use common::{FLAKY_EMAIL, User, cluster, fixture, flaky_runs, times_processed, with};
-use laravel::db;
+use laravel::db::{self, col, values};
+use laravel::time::Timestamp;
 use laravel_workos::FakeUser;
 use serde_json::json;
 
@@ -100,6 +102,141 @@ async fn two_events_about_one_new_person_on_two_servers_make_one_user() {
             .await;
         assert_eq!(users, 1, "{email}");
     }
+}
+
+// Two events about one person whose directory linked their account, and whose `email_verified_at`
+// was cleared since, on two servers at once: both update that account through the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_events_about_one_linked_person_on_two_servers_update_their_one_account() {
+    let cluster = cluster(2).await;
+    let added = fixture("dsync.group.user_added")["data"].clone();
+    let organization = added["user"]["organization_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fakes = [
+        cluster
+            .fake(0)
+            .await
+            .verified_domain(&organization, "example.com"),
+        cluster
+            .fake(1)
+            .await
+            .verified_domain(&organization, "example.com"),
+    ];
+
+    for round in 0..10 {
+        let email = format!("person{round}@example.com");
+        let person = with(
+            added["user"].clone(),
+            json!({ "id": format!("directory_user_{round}"), "email": email }),
+        );
+        fakes[0]
+            .webhook("dsync.user.created", person.clone())
+            .send(&cluster.apps[0])
+            .await
+            .assert_ok();
+        cluster
+            .run(async || {
+                db::table("users")
+                    .filter(col("email").eq(&email))
+                    .update(values! { email_verified_at: None::<Timestamp> })
+                    .await
+                    .unwrap()
+            })
+            .await;
+
+        // The group event carries the person as they were, so the newer rename stays.
+        let renamed = fakes[0].webhook(
+            "dsync.user.updated",
+            with(
+                person.clone(),
+                json!({ "last_name": "Renamed", "updated_at": "2030-01-01T00:00:00.000Z" }),
+            ),
+        );
+        let grouped = fakes[1].webhook(
+            "dsync.group.user_added",
+            with(added.clone(), json!({ "user": person })),
+        );
+        let (a, b) = tokio::join!(
+            renamed.clone().send(&cluster.apps[0]),
+            grouped.clone().send(&cluster.apps[1])
+        );
+        // A deadlock's loser fails after its retries, and WorkOS sends it again.
+        if !a.status().is_success() {
+            renamed.send(&cluster.apps[0]).await.assert_ok();
+        }
+        if !b.status().is_success() {
+            grouped.send(&cluster.apps[1]).await.assert_ok();
+        }
+        let users = cluster
+            .run(async || {
+                User::query()
+                    .filter(User::email.eq(&email))
+                    .get()
+                    .await
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(users.len(), 1, "{email}");
+        assert_eq!(users[0].name, "Eric Renamed", "{email}");
+    }
+}
+
+// The application changes a linked person's address on one server while their directory's update
+// arrives on another: the update waits for that change, then decides on the account as it is,
+// rather than writing back the address the change replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_directory_update_waits_for_a_change_to_the_account_on_another_server() {
+    let cluster = cluster(2).await;
+    let person = fixture("dsync.user.created")["data"].clone();
+    let workos = cluster
+        .fake(0)
+        .await
+        .verified_domain(person["organization_id"].as_str().unwrap(), "foo-corp.com");
+    let created = with(
+        person.clone(),
+        json!({ "email": "lela@foo-corp.com", "updated_at": "2021-06-25T10:00:00.000Z" }),
+    );
+    workos
+        .webhook("dsync.user.created", created)
+        .send(&cluster.apps[0])
+        .await
+        .assert_ok();
+
+    let moved = workos.webhook(
+        "dsync.user.updated",
+        with(
+            person,
+            json!({ "email": "lela@personal.example", "first_name": "Lela", "last_name": "Block", "updated_at": "2021-06-26T10:00:00.000Z" }),
+        ),
+    );
+    let (_, delivered) = tokio::join!(
+        cluster.on(1, async || {
+            db::transaction(async |_| {
+                db::table("users")
+                    .filter(col("email").eq("lela@foo-corp.com"))
+                    .update(values! { email: "lela@personal.example" })
+                    .await?;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                Ok(())
+            })
+            .await
+            .unwrap()
+        }),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            moved.send(&cluster.apps[0]).await
+        },
+    );
+    delivered.assert_ok();
+    let lela = cluster
+        .run(async || User::query().first().await.unwrap().unwrap())
+        .await;
+    assert_eq!(
+        (lela.email.as_str(), lela.name.as_str()),
+        ("lela@personal.example", "Lela Block")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

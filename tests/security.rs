@@ -320,6 +320,58 @@ async fn a_directory_makes_no_account_outside_its_organizations_verified_domains
     );
 }
 
+// Evil's directory gives an account it made ceo@bigcorp.example, outside Evil's verified domains.
+// With that address, the account would block the CEO's own sign-up, and in an application with
+// password resets, the CEO could reset into it, a member of Evil's organization. The update goes
+// through the link, but the account keeps its address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_cant_move_an_account_it_linked_outside_its_verified_domains() {
+    let cluster = cluster(1).await;
+    let workos = cluster
+        .fake(0)
+        .await
+        .verified_domain("org_evil", "evil.example");
+    workos
+        .webhook(
+            "dsync.user.created",
+            directory_user("directory_user_eve", "org_evil", "eve@evil.example"),
+        )
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let eve = user_with_email(&cluster, "eve@evil.example").await.unwrap();
+
+    let moved = with(
+        directory_user("directory_user_eve", "org_evil", "ceo@bigcorp.example"),
+        json!({ "first_name": "Chief", "last_name": "Executive", "updated_at": "2030-01-01T00:00:00.000Z" }),
+    );
+    workos
+        .webhook("dsync.user.updated", moved)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let kept = fresh(&cluster, &eve).await;
+    assert_eq!(
+        (kept.email.as_str(), kept.name.as_str()),
+        ("eve@evil.example", "Chief Executive"),
+        "the rest of the update applies"
+    );
+    assert!(kept.email_verified_at.is_some());
+
+    // The CEO signs up herself, into an account of her own.
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_ceo").email("ceo@bigcorp.example"),
+        )
+        .await
+        .assert_redirect_to("/");
+    let ceo = user_with_email(&cluster, "ceo@bigcorp.example")
+        .await
+        .expect("the CEO signed up");
+    assert_ne!(ceo.id, eve.id);
+}
+
 // A directory may delete the users it made, but deleting one who owns another organization would
 // make laravel-organization trash it, so a directory would reach another organization's data.
 #[cfg(feature = "organizations")]

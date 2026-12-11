@@ -10,6 +10,7 @@ use laravel::foundation::ServiceProvider;
 use crate::config::CALLBACK;
 use crate::console::Prune;
 use crate::http::RedirectIfSignedIn;
+use crate::models::directory;
 use crate::models::user::{accounts_with, email_verified, find, key_of, sync};
 use crate::{
     Error, HasWorkOSId, Profile, ValidateSessionWithWorkOS, WorkOS, WorkOSConfig, authenticate,
@@ -328,6 +329,9 @@ pub(crate) struct Users {
     pub(crate) find_by_workos_id: fn(String) -> BoxFuture<Option<i64>>,
     /// The account with the address.
     pub(crate) find_by_email: fn(String) -> BoxFuture<Option<Account>>,
+    /// Brings the account, which a directory of the WorkOS organization linked, up to date through
+    /// that link: whether it's still there.
+    pub(crate) update: fn(String, i64, Profile) -> BoxFuture<bool>,
     /// Deletes the user as `user.delete()` does, with its model events.
     pub(crate) delete: fn(i64) -> BoxFuture<()>,
     /// Whether the user owns or belongs to an organization that isn't trashed.
@@ -361,6 +365,9 @@ impl Users {
                         .max_by_key(|user| email_verified(*user))
                         .map(|user| (key_of(user), email_verified(user))))
                 })
+            },
+            update: |organization, key, profile| {
+                Box::pin(async move { directory::update::<U>(&organization, key, profile).await })
             },
             delete: |key| {
                 Box::pin(async move {

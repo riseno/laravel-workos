@@ -8,8 +8,9 @@ use laravel::db::{self, col, values};
 use laravel::time::Timestamp;
 use workos::{DirectoryGroup, DirectoryUser, DsyncUserUpdatedData, OrganizationDomainState};
 
+use crate::models::user::{accounts_with, email_verified, text_column, updated};
 use crate::service_provider::{Provisioning, Users};
-use crate::{Profile, WorkOS};
+use crate::{HasWorkOSId, Profile, WorkOS};
 
 const USERS: &str = "workos_directory_users";
 const GROUPS: &str = "workos_directory_group_users";
@@ -106,13 +107,26 @@ pub(crate) async fn sync_user(person: &Person<'_>) -> laravel::Result<Option<i64
     }
 }
 
-/// Makes or updates the local user, and their membership with their groups' role, only on one of
-/// the organization's verified domains, or for the account its directory linked before. Otherwise
-/// one customer's directory could make an account for another company's address, which that
-/// person's own sign-up would then land in, or bring another company's user into its
-/// organization. An account whose own address nobody verified isn't linked either, as whoever
-/// registered it could still sign in to it. The person keeps the local user they had, if any.
+/// Makes or updates the local user, and their membership with their groups' role. The person
+/// keeps the local user they had, if any, when no account may be theirs.
 async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result<Option<i64>> {
+    let Some(linked) = link(person, user_id).await? else {
+        return Ok(user_id);
+    };
+    #[cfg(feature = "organizations")]
+    assign_role(person.organization_id, linked).await?;
+    Ok(Some(linked))
+}
+
+/// The person's local user, brought up to date. The account their directory linked is updated
+/// through that link, whatever its verification is now, as laravel-scim does, and so is one with
+/// their address that another of the organization's directory users links, as when someone is
+/// provisioned again. A new link is made only on one of the organization's verified domains:
+/// otherwise one customer's directory could make an account for another company's address, which
+/// that person's own sign-up would then land in, or bring another company's user into its
+/// organization. An account whose own address nobody verified isn't linked either, as whoever
+/// registered it could still sign in to it. `None`, with a warning, when no account may be theirs.
+async fn link(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result<Option<i64>> {
     let Some(profile) = Profile::from_directory(person.email, person.first_name, person.last_name)
     else {
         return Err(laravel::Error::msg(format!(
@@ -121,38 +135,105 @@ async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result
         )));
     };
     let users = laravel::resolve::<Users>().await?;
-    let account = (users.find_by_email)(profile.email.clone()).await?;
-    let refused = match account {
-        Some((key, _)) if linked_by(person.organization_id, key).await? => None,
-        Some((_, false)) => Some(
-            "a directory lists the email of an account here whose address isn't verified, so it isn't linked: the account's owner can verify it",
-        ),
-        _ if on_verified_domain(person.organization_id, &profile.email).await? => None,
-        _ => Some(
-            "a directory lists an email outside its organization's verified domains, so the person isn't provisioned: verify the email's domain for the organization in WorkOS",
-        ),
-    };
-    if let Some(reason) = refused {
-        tracing::warn!(
-            directory_user = person.id,
-            organization = person.organization_id,
-            "{reason}"
-        );
-        return Ok(user_id);
+    let organization = person.organization_id;
+    if let Some(key) = user_id
+        && (users.update)(organization.to_owned(), key, profile.clone()).await?
+    {
+        return Ok(Some(key));
     }
+    let account = (users.find_by_email)(profile.email.clone()).await?;
+    let linked = match account {
+        Some((key, _)) if linked_by(organization, key).await? => {
+            (users.update)(organization.to_owned(), key, profile).await?;
+            key
+        }
+        Some((_, false)) => {
+            return skip(
+                person,
+                "a directory lists the email of an account here whose address isn't verified, so it isn't linked: the account's owner can verify it",
+            );
+        }
+        _ if on_verified_domain(organization, &profile.email).await? => {
+            (users.sync)(profile).await?
+        }
+        _ => {
+            return skip(
+                person,
+                "a directory lists an email outside its organization's verified domains, so the person isn't provisioned: verify the email's domain for the organization in WorkOS",
+            );
+        }
+    };
     let existed = user_id.is_some() || account.is_some();
-    let user_id = (users.sync)(profile).await?;
     db::table(USERS)
         .filter(col("id").eq(person.id))
         .update(if existed {
-            values! { user_id: user_id }
+            values! { user_id: linked }
         } else {
-            values! { user_id: user_id, created_user: true }
+            values! { user_id: linked, created_user: true }
         })
         .await?;
-    #[cfg(feature = "organizations")]
-    assign_role(person.organization_id, user_id).await?;
-    Ok(Some(user_id))
+    Ok(Some(linked))
+}
+
+/// Leaves the person without a local user, with a warning that says why.
+fn skip(person: &Person<'_>, reason: &str) -> laravel::Result<Option<i64>> {
+    tracing::warn!(
+        directory_user = person.id,
+        organization = person.organization_id,
+        "{reason}"
+    );
+    Ok(None)
+}
+
+/// Brings the account `key`, which a directory of the WorkOS organization linked, up to date
+/// through that link: whether it's still there. The directory vouches for an address only on the
+/// organization's verified domains, as laravel-scim's does, so `email_verified_at` is set only
+/// there. A change to an address outside them isn't applied, with a warning: a directory could
+/// otherwise give an account it made another company's address, whose owner, resetting its
+/// password, would land in the directory's organization. Nor is one to an address another account
+/// has, which the database would refuse in every later event about the person. WorkOS is asked
+/// about the domain only when the address changes or the account's isn't verified.
+pub(crate) async fn update<U: HasWorkOSId>(
+    organization_id: &str,
+    key: i64,
+    mut profile: Profile,
+) -> laravel::Result<bool> {
+    // With a lock, so a change to the account on another server commits first, and the address
+    // kept below is the one it has now, not one that change replaced.
+    let Some(user) = db::table(U::META.table)
+        .filter(col(U::META.key.name()).eq(key))
+        .lock_for_update()
+        .first::<U>()
+        .await?
+    else {
+        return Ok(false);
+    };
+    let address = text_column(&user, "email").map(|email| email.to_lowercase());
+    let same = address.as_deref() == Some(profile.email.as_str());
+    profile.email_verified = (same && email_verified(&user))
+        || on_verified_domain(organization_id, &profile.email).await?;
+    if let Some(address) = address
+        && !same
+    {
+        let refused = if !profile.email_verified {
+            Some(
+                "a directory changed the address of an account it linked to one outside its organization's verified domains, so the account keeps its address: verify the email's domain for the organization in WorkOS",
+            )
+        } else if !accounts_with::<U>(&profile.email).await?.is_empty() {
+            Some(
+                "a directory changed the address of an account it linked to one another account here has, so the account keeps its address: change the address of one of them",
+            )
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            tracing::warn!(user = key, organization = organization_id, "{reason}");
+            profile.email = address;
+            profile.email_verified = false;
+        }
+    }
+    updated(user, &profile).await?;
+    Ok(true)
 }
 
 /// Whether a directory of the WorkOS organization made or linked the local user `user_id`.

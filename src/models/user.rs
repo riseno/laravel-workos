@@ -167,8 +167,9 @@ pub trait HasWorkOSId: Authenticatable + Model<Key: UserKey> + OrganizationsFeat
 
     /// Brings the account the package found for someone WorkOS describes up to date: on each
     /// sign-in, each `user.updated`, and each directory event about them. The package chose the
-    /// account: the one with their WorkOS id, else one whose address WorkOS verified and whose own
-    /// `email_verified_at` is set, and for a WorkOS user never one linked to another.
+    /// account: the one with their WorkOS id, or the one their directory linked, else one whose
+    /// address WorkOS verified and whose own `email_verified_at` is set, and for a WorkOS user
+    /// never one linked to another.
     ///
     /// By default it writes the columns [`create_from_workos`](Self::create_from_workos) writes,
     /// straight to the table. Override both for model events. Whatever it writes, the package
@@ -376,7 +377,7 @@ pub(crate) async fn sync<U: HasWorkOSId>(profile: Profile) -> laravel::Result<U>
     }
 }
 
-async fn updated<U: HasWorkOSId>(user: U, profile: &Profile) -> laravel::Result<U> {
+pub(crate) async fn updated<U: HasWorkOSId>(user: U, profile: &Profile) -> laravel::Result<U> {
     let before = (user.workos_id(), text_column(&user, "email"));
     let user = user.update_from_workos(profile).await?;
     keep(user, Some(before), profile).await
