@@ -1,4 +1,5 @@
 {
+  "object": "event",
   "event": "organization_membership.created",
   "id": "event_04FKJ843CVE8F7BXQSPFH0M53V",
   "data": {
@@ -19,6 +20,7 @@
       "department": "Engineering",
       "job_title": "Software Engineer"
     },
+    "directory_managed": false,
     "created_at": "2023-11-16T21:32:25.235Z",
     "updated_at": "2023-11-16T21:32:25.235Z"
   },

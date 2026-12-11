@@ -221,15 +221,15 @@ fn expired(tokens: &str, password: &str) -> bool {
     let Ok(sealed) = workos::unseal_session(tokens, password) else {
         return true;
     };
-    let expires = sealed
-        .access_token
-        .expose()
-        .split('.')
-        .nth(1)
-        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
-        .and_then(|payload| serde_json::from_slice::<serde_json::Value>(&payload).ok())
-        .and_then(|claims| claims["exp"].as_i64());
+    let expires = claims(sealed.access_token.expose()).and_then(|claims| claims["exp"].as_i64());
     expires.is_none_or(|expires| laravel::now().timestamp().as_second() >= expires)
+}
+
+/// An access token's claims, unverified: read only from one WorkOS just sent, or after the SDK
+/// verified it.
+pub(crate) fn claims(token: &str) -> Option<serde_json::Value> {
+    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    serde_json::from_slice(&payload).ok()
 }
 
 #[cfg(test)]

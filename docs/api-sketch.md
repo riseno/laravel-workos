@@ -276,6 +276,11 @@ and tokens never appear in `Debug`, logs or errors.
   `without_webhooks()` and `FakeSignIn`, `FakeMembership`, `FakeDirectoryUser`, `FakeGroup`,
   `FakeDirectory`, `FakeOrganization` and `FakeSession` too. `choose_owner_using` takes any
   `UserKey`.
+- After the staging run: the callback revokes the WorkOS session of a sign-in it refuses after the
+  code exchange, as AuthKit otherwise keeps signing the browser back in as that person. The
+  fake's memberships, sessions and tokens follow WorkOS's real payloads and claims (`client_id`,
+  `roles`, `jti`, an `iss` naming the client), and `jobs::complete` fills only Directory Sync's
+  events. `tests/live.rs` holds the staging checks, ignored unless asked for.
 
 ## Left out of pass 1, on purpose
 

@@ -71,8 +71,9 @@ impl ProcessWebhook {
     }
 }
 
-/// A webhook's body as the SDK's event envelope, which wants an `object` that WorkOS's documented
-/// payloads leave out.
+/// A webhook's body as the SDK's event envelope, which wants an `object`. WorkOS sends one; the
+/// documented examples of Directory Sync's events, which no live directory has sent here yet,
+/// leave it out.
 pub(crate) fn envelope(body: &str) -> Result<EventSchema, Error> {
     let mut event: Value =
         serde_json::from_str(body).map_err(|error| Error::InvalidWebhook(error.to_string()))?;
@@ -102,10 +103,10 @@ fn data<T: DeserializeOwned>(event: &EventSchema) -> laravel::Result<T> {
     })
 }
 
-/// Fills in what WorkOS's documented payloads leave out but the SDK's generated types require,
-/// with values that mean nothing was said: a directory user without `object` or
-/// `raw_attributes`, a group without `object`, a membership without `directory_managed`, a
-/// session without `auth_method`, `status` or `expires_at`.
+/// Fills in what WorkOS's documented examples of Directory Sync's events leave out but the SDK's
+/// generated types require, with values that mean nothing was said: a directory user without
+/// `object` or `raw_attributes`, a group without `object`. The staging run found every other event
+/// complete as WorkOS sends it (`tests/live.rs`), but had no directory to send these.
 fn complete(event: &str, data: &mut Value) {
     fn fill(object: &mut Value, defaults: &[(&str, Value)]) {
         if let Some(object) = object.as_object_mut() {
@@ -128,33 +129,6 @@ fn complete(event: &str, data: &mut Value) {
         }
         event if event.starts_with("dsync.user.") => fill(data, &directory_user),
         event if event.starts_with("dsync.group.") => fill(data, &group),
-        event if event.starts_with("organization_membership.") => fill(
-            data,
-            &[
-                ("object", Value::from("organization_membership")),
-                ("custom_attributes", empty()),
-                ("directory_managed", Value::from(false)),
-            ],
-        ),
-        event if event.starts_with("session.") => {
-            let status = if event == "session.revoked" {
-                "revoked"
-            } else {
-                "active"
-            };
-            fill(
-                data,
-                &[
-                    ("object", Value::from("session")),
-                    ("auth_method", Value::from("unknown")),
-                    ("status", Value::from(status)),
-                ],
-            );
-            if let Some(ended) = data.get("updated_at").cloned() {
-                fill(data, &[("expires_at", ended)]);
-            }
-        }
-        event if event.starts_with("user.") => fill(data, &[("object", Value::from("user"))]),
         _ => {}
     }
 }
@@ -413,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn every_documented_payload_reads_as_the_sdks_type() {
+    fn every_fixture_reads_as_the_sdks_type() {
         let user = event(include_str!("../../tests/fixtures/user.created.json"));
         assert_eq!(
             data::<workos::User>(&user).unwrap().email,

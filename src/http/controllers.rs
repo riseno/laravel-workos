@@ -11,6 +11,7 @@ use workos::user_management::{
     AuthenticateWithCodeParams, GetLogoutUrlParams, RevokeSessionParams,
 };
 
+use super::claims;
 use super::session::verify;
 use super::sign_in::{PENDING_KEY, Pending, SignIn, away};
 use crate::models::directory::timestamp;
@@ -109,6 +110,29 @@ pub async fn authenticate<U: HasWorkOSId>(
         .await
         .map_err(|error| Error::from_sdk("sign the user in", &error))?;
 
+    // WorkOS has signed them in, and AuthKit keeps a session of its own for them: a sign-in
+    // refused from here on revokes it, or every later `/login` would come straight back as them
+    // and be refused again, and nobody could sign in from that browser.
+    let workos_session = claims(authenticated.access_token.expose())
+        .and_then(|claims| claims["sid"].as_str().map(str::to_owned));
+    let signed_in = complete(auth, &session, &workos, &client, authenticated).await;
+    if signed_in.is_err()
+        && let Some(id) = &workos_session
+    {
+        revoke(&client, id).await;
+    }
+    signed_in
+}
+
+/// The rest of the callback, once WorkOS has signed the user in: checks the tokens, finds or makes
+/// the local user and their membership, logs them in and keeps the session.
+async fn complete<U: HasWorkOSId>(
+    auth: Auth<U>,
+    session: &Session,
+    workos: &WorkOS,
+    client: &workos::Client,
+    authenticated: workos::AuthenticateResponse,
+) -> laravel::Result<Redirect> {
     let password = workos.cookie_password()?;
     let profile = Profile::from_user(&authenticated.user);
     let updated_at = timestamp(&authenticated.user.updated_at);
@@ -122,7 +146,7 @@ pub async fn authenticate<U: HasWorkOSId>(
         password,
     )
     .map_err(|error| Error::from_sdk("seal the session", &error))?;
-    let verified = verify(&client, &tokens, password).await?;
+    let verified = verify(client, &tokens, password).await?;
     if !verified.authenticated {
         return Err(Error::WorkOS(format!(
             "signed the user in, but its access token doesn't verify against the environment's JWKS ({}): check WORKOS_CLIENT_ID",
@@ -204,15 +228,7 @@ pub async fn logout<U: HasWorkOSId>(
     };
     session::end(&id).await?;
     let client = workos.client()?;
-    let revoked = client
-        .user_management()
-        .revoke_session(RevokeSessionParams::new(workos::RevokeSession {
-            session_id: id.clone(),
-        }))
-        .await;
-    if let Err(error) = revoked {
-        tracing::warn!(error = %Error::from_sdk("revoke the session", &error), "the WorkOS session wasn't revoked; its logout URL will try");
-    }
+    revoke(&client, &id).await;
     let mut logout = GetLogoutUrlParams::new(id);
     logout.return_to = Some(laravel::url::to("/"));
     let url = client
@@ -220,4 +236,19 @@ pub async fn logout<U: HasWorkOSId>(
         .get_logout_url(logout)
         .map_err(|error| Error::from_sdk("build the logout URL", &error))?;
     Ok(away(url, request.header("x-inertia").is_some()))
+}
+
+/// Revokes the WorkOS session `id`, which ends AuthKit's own session for it too. WorkOS being
+/// unreachable is a warning, not a failure: a sign-out still goes to the logout URL, which revokes
+/// it as well, and a refused sign-in's session lasts until it expires.
+async fn revoke(client: &workos::Client, id: &str) {
+    let revoked = client
+        .user_management()
+        .revoke_session(RevokeSessionParams::new(workos::RevokeSession {
+            session_id: id.to_owned(),
+        }))
+        .await;
+    if let Err(error) = revoked {
+        tracing::warn!(error = %Error::from_sdk("revoke the session", &error), "the WorkOS session wasn't revoked");
+    }
 }

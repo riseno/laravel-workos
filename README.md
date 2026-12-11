@@ -154,6 +154,8 @@ the logout redirect, and `https://your-app.example/workos/webhook` as a webhook 
   `name`, `email`, `avatar` and `email_verified_at` are kept up to date. An account whose address
   nobody verified isn't linked, since whoever registered it could still sign in to it: the
   sign-in gets a `403` page that says to verify the address first.
+- A sign-in the callback refuses also revokes the WorkOS session AuthKit just made, so the next
+  `/login` shows AuthKit's page again rather than coming straight back as the same person.
 
 The package chooses the account; to write it yourself, as with `create!` and `update!` when your
 listeners need model events, implement the two methods that write:
@@ -506,8 +508,12 @@ application from booting, with what to change.
 
 ## Limits
 
-- 0.1.0, not yet on crates.io: tested against the fake and WorkOS's documented payloads, not yet
-  against a live WorkOS environment.
+- 0.1.0, not yet on crates.io. Checked against a WorkOS staging environment on 2026-12-11, as
+  `tests/live.rs` does again when asked: sign-in, sessions, refreshes, sign-out, webhooks,
+  organizations and the Admin Portal. Not yet Directory Sync, which that environment didn't have,
+  so its events are still read as WorkOS's documentation shows them.
+- AuthKit's hosted page refused an address whose part before the `@` isn't ASCII, which WorkOS's
+  API accepts.
 - SSO goes through AuthKit; the standalone SSO API's flow isn't wrapped.
 - Rotating `APP_KEY` signs WorkOS users out, unless `WORKOS_COOKIE_PASSWORD` is set.
 - The default `create_from_workos` and `update_from_workos` write the users table directly, so

@@ -70,3 +70,13 @@ The first version: WorkOS for Laravel Rust, on WorkOS's own SDK, the `workos` cr
   `.signed_with(..)` make deliveries the route refuses; and `FakeMembership`,
   `FakeDirectoryUser`, `FakeGroup`, `FakeDirectory`, `FakeOrganization` and `FakeSession` build
   the data of every event the package handles.
+- Checked against a WorkOS staging environment: `tests/live.rs`, ignored unless run with an
+  environment's keys, signs in with real tokens, refreshes, revokes and signs out, links accounts,
+  maps an organization and its memberships, opens an Admin Portal link, and reads real events.
+- A sign-in the callback refuses after WorkOS signed the user in, as an account it can't link,
+  revokes that WorkOS session, which ends AuthKit's own: the next `/login` shows AuthKit's page
+  again, where before it came straight back as the same person and was refused again.
+- The fake's memberships, sessions and access tokens are shaped as WorkOS's real ones, and a
+  refresh after the membership ended is refused with WorkOS's `organization_membership_not_found`.
+  Real events come complete, so only Directory Sync's, which the staging run couldn't send, are
+  still completed before the SDK reads them.

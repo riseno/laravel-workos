@@ -393,7 +393,10 @@ async fn a_payload_the_sdk_cant_read_is_refused_with_the_field_it_needs() {
     let workos = cluster.fake(0).await;
 
     workos
-        .webhook("session.revoked", json!({ "id": "session_01" }))
+        .webhook(
+            "session.revoked",
+            json!({ "object": "session", "id": "session_01" }),
+        )
         .send(cluster.app())
         .await
         .assert_status(400)

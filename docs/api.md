@@ -31,7 +31,7 @@ traits and the common types. Methods return `laravel::Result`; a failure carries
 | --- | --- | --- |
 | `GET /login` | `login` | Redirects to AuthKit with a new state and PKCE challenge, kept in the session. Reads nothing from the query string, so a link can't choose the SSO. Marked `#[laravel::auth::page(login)]`. A signed-in user goes to the intended page, else home, with the `status` flash "You're signed in already." |
 | `GET /register` | `register` | AuthKit's sign-up screen (`screen_hint=sign-up`); a signed-in user as on `/login` |
-| `GET /authenticate`, or `WORKOS_REDIRECT_URL`'s path | `authenticate::<U>` | Checks the state in constant time, exchanges the code with the verifier, the user's IP and user agent, checks the access token against the JWKS, syncs the user and, with `organizations`, their membership, logs them in, stores the session, redirects to the intended page, else `/` |
+| `GET /authenticate`, or `WORKOS_REDIRECT_URL`'s path | `authenticate::<U>` | Checks the state in constant time, exchanges the code with the verifier, the user's IP and user agent, checks the access token against the JWKS, syncs the user and, with `organizations`, their membership, logs them in, stores the session, redirects to the intended page, else `/`. A sign-in it refuses after the exchange revokes that WorkOS session |
 | `POST /logout` | `logout::<U>` | Revokes the WorkOS session, logs out, redirects to WorkOS's logout URL with `return_to` the home page |
 | `POST /workos/webhook` (no session, no CSRF), unless `without_webhooks()` | `webhook` | Verifies `WorkOS-Signature`, stores the event once, queues `ProcessWebhook` unless processed, answers `{"received": true}` |
 
@@ -93,10 +93,11 @@ Rows: `workos_directory_users` (keyed by the directory user's id, newest `update
 
 `user_id` is the local user's key, when the person has one. `event_id` is the same on every retry,
 for a listener that must act once to remember. Every event derives `Event` and
-`Queueable`, so `#[listener(queued)]` works. Payloads that leave out fields the SDK's types require
-(`object`, `raw_attributes`, `directory_managed`, a session's `auth_method`, `status`,
-`expires_at`) are filled with neutral values first, as WorkOS's documented examples do; data the
-SDK still can't read is `Error::InvalidWebhook`, naming the field. On the `sync` queue the
+`Queueable`, so `#[listener(queued)]` works. Directory Sync's events that leave out fields the
+SDK's types require (an envelope's `object`, a directory user's or group's `object` and
+`raw_attributes`), as WorkOS's documented examples do, are filled with neutral values first; the
+other events come complete from WorkOS, as the staging run found. Data the SDK can't read is
+`Error::InvalidWebhook`, naming the field. On the `sync` queue the
 delivery runs the job, so a failing listener makes the delivery a `500`.
 
 ## The Admin Portal

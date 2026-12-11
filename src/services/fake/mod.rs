@@ -189,10 +189,16 @@ impl WorkOSFake {
     /// # }
     /// ```
     pub fn webhook(&self, event: &str, data: impl Into<Value>) -> FakeWebhook {
+        let mut data = data.into();
+        // WorkOS sends a revoked session as ended.
+        if event == "session.revoked" && data["status"] == "active" {
+            data["status"] = json!("revoked");
+            data["ended_at"] = data["updated_at"].clone();
+        }
         FakeWebhook {
             id: format!("event_fake_{}", self.state.store.next()),
             event: event.to_owned(),
-            data: data.into(),
+            data,
             secret: self
                 .workos
                 .webhook_secret()
@@ -778,9 +784,11 @@ impl Store {
     fn authenticate(&self, grant: Grant) -> Value {
         let now = millis(system_now()) / 1000;
         let mut claims = json!({
-            "iss": BASE_URL,
+            "iss": format!("{BASE_URL}/user_management/{}", self.client_id),
             "sub": grant.user.id,
             "sid": grant.session_id,
+            "jti": format!("fake_{}", random_hex(8)),
+            "client_id": self.client_id,
             "iat": now,
             "auth_time": now,
             "exp": now + ACCESS_TOKEN_SECONDS,
@@ -789,6 +797,7 @@ impl Store {
         if let Some((organization, role)) = &grant.user.organization {
             claims["org_id"] = json!(organization);
             claims["role"] = json!(role);
+            claims["roles"] = json!([role]);
         }
         let refresh_token = format!("refresh_fake_{}", random_hex(16));
         let answer = json!({
@@ -896,12 +905,13 @@ impl Store {
     }
 
     fn exchange(&self, body: &Value) -> (StatusCode, Value) {
-        let refused = |description: &str| {
+        let refused_as = |error: &str, description: &str| {
             (
                 StatusCode::BAD_REQUEST,
-                json!({ "error": "invalid_grant", "error_description": description }),
+                json!({ "error": error, "error_description": description }),
             )
         };
+        let refused = |description: &str| refused_as("invalid_grant", description);
         let grant = match body["grant_type"].as_str() {
             Some("authorization_code") => {
                 let code = body["code"].as_str().unwrap_or_default();
@@ -943,7 +953,10 @@ impl Store {
                     {
                         Some(Some(now)) => now.clone_into(role),
                         Some(None) => {
-                            return refused("The user is no longer a member of the organization.");
+                            return refused_as(
+                                "organization_membership_not_found",
+                                "User is not a member of the organization.",
+                            );
                         }
                         None => {}
                     }
@@ -1014,6 +1027,76 @@ fn iso(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fake's answer to a code exchange for `user_01`, an admin of `org_01`.
+    fn signed_in(state: &FakeState) -> Value {
+        let code = state.store.issue_code(
+            FakeUser::new("user_01").organization("org_01", "admin"),
+            None,
+        );
+        state
+            .store
+            .exchange(&json!({ "grant_type": "authorization_code", "code": code }))
+            .1
+    }
+
+    // As WorkOS refused it in the staging run.
+    #[test]
+    fn a_refresh_after_the_membership_ended_is_refused_as_workos_refuses_it() {
+        let state = FakeState::new("client_test".to_owned());
+        let answer = signed_in(&state);
+        state.store.membership_changed(
+            "organization_membership.deleted",
+            &json!({ "user_id": "user_01", "organization_id": "org_01", "status": "inactive" }),
+        );
+        let (status, refusal) = state.store.exchange(&json!({
+            "grant_type": "refresh_token",
+            "refresh_token": answer["refresh_token"],
+        }));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refusal["error"], "organization_membership_not_found");
+    }
+
+    // The claims a real access token carried in the staging run, `tests/live.rs`.
+    #[test]
+    fn its_tokens_carry_the_claims_workos_signs() {
+        let state = FakeState::new("client_test".to_owned());
+        let answer = signed_in(&state);
+        let token = answer["access_token"].as_str().unwrap();
+        let claims = crate::http::claims(token).unwrap();
+        let mut names: Vec<&str> = claims
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "auth_time",
+                "client_id",
+                "exp",
+                "iat",
+                "iss",
+                "jti",
+                "org_id",
+                "permissions",
+                "role",
+                "roles",
+                "sid",
+                "sub"
+            ]
+        );
+        assert_eq!(
+            (claims["iss"].as_str(), claims["client_id"].as_str()),
+            (
+                Some("https://api.workos.invalid/user_management/client_test"),
+                Some("client_test")
+            )
+        );
+        assert_eq!(claims["roles"], json!(["admin"]));
+    }
 
     #[tokio::test]
     async fn its_tokens_verify_against_its_jwks_through_the_sdk() {

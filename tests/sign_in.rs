@@ -263,6 +263,39 @@ async fn an_existing_account_is_linked_by_a_verified_email_and_never_taken_over(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_the_callback_refuses_ends_its_workos_session() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    cluster
+        .run(async || {
+            create!(User {
+                name: "Taylor",
+                email: "taylor@example.com",
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+
+    // AuthKit keeps its own session for whoever WorkOS signed in: left alone, every later `/login`
+    // came straight back as them and was refused again, so nobody could sign in from that browser.
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_taylor")
+                .email("taylor@example.com")
+                .session("session_01"),
+        )
+        .await
+        .assert_forbidden()
+        .assert_guest();
+    workos.assert_sent(|request| {
+        request.path == "/user_management/sessions/revoke"
+            && request.body["session_id"] == "session_01"
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signing_out_revokes_the_workos_session_and_ends_authkits() {
     let cluster = cluster(1).await;
     let workos = cluster.fake(0).await;

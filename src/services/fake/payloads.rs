@@ -1,6 +1,6 @@
 //! The data of every webhook the package handles, besides [`FakeUser`](super::FakeUser)'s, shaped
-//! as WorkOS's documentation shows each event and dated now, by the application's clock, so a
-//! later one is newer.
+//! as WorkOS sends each event and dated now, by the application's clock, so a later one is newer.
+//! The directory's events follow WorkOS's documentation, as no live directory has sent one yet.
 
 use laravel_core::clock::system_now;
 use serde_json::{Value, json};
@@ -94,6 +94,9 @@ impl From<FakeMembership> for Value {
             "organization_id": membership.organization,
             "status": membership.status,
             "role": { "slug": membership.role },
+            "roles": [{ "slug": membership.role }],
+            "custom_attributes": {},
+            "directory_managed": false,
             "created_at": CREATED_AT,
             "updated_at": iso(system_now()),
         })
@@ -466,8 +469,32 @@ impl From<FakeSession> for Value {
             "organization_id": session.organization,
             "ip_address": "192.0.2.1",
             "user_agent": "laravel_workos::fake()",
+            "auth_method": "password",
+            "status": "active",
+            "expires_at": "2026-01-08T00:00:00.000Z",
+            "ended_at": null,
             "created_at": CREATED_AT,
             "updated_at": iso(system_now()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // WorkOS's real payloads carry every field the SDK's types require, which its documentation's
+    // examples leave out, so the fake's do too.
+    #[test]
+    fn memberships_and_sessions_are_shaped_as_workos_sends_them() {
+        let membership: Value = FakeMembership::new("user_01", "org_01")
+            .role("admin")
+            .into();
+        let membership: workos::OrganizationMembershipCreatedData =
+            serde_json::from_value(membership).unwrap();
+        assert_eq!(membership.role.slug, "admin");
+        let session: Value = FakeSession::new("session_01", "user_01").into();
+        serde_json::from_value::<workos::SessionCreatedData>(session.clone()).unwrap();
+        serde_json::from_value::<workos::SessionRevokedData>(session).unwrap();
     }
 }
