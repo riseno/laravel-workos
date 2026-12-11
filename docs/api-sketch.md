@@ -270,6 +270,12 @@ and tokens never appear in `Debug`, logs or errors.
   for an admin of its organization (`Error::NotAdmin`, which replaced `NotLinked`; the
   `PortalOrganization` forms went). `SignIn` reads no SSO hints from the query string. A
   `workos_users` table keeps each WorkOS user's last applied `updated_at`.
+- After the dogfood test: `HasWorkOSId::sync_from_workos` became `create_from_workos` and
+  `update_from_workos`, which only write, so the package keeps choosing the account and its link.
+  `AccountExists` became a `403`; `NoWorkOSSession` and `StaleSignature` were added;
+  `without_webhooks()` and `FakeSignIn`, `FakeMembership`, `FakeDirectoryUser`, `FakeGroup`,
+  `FakeDirectory`, `FakeOrganization` and `FakeSession` too. `choose_owner_using` takes any
+  `UserKey`.
 
 ## Left out of pass 1, on purpose
 

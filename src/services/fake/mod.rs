@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::future::IntoFuture;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use aws_lc_rs::rand::SystemRandom;
@@ -13,11 +15,17 @@ use laravel::Application;
 use laravel::container::Inject;
 use laravel::http::{HeaderMap, HeaderValue, StatusCode, header};
 use laravel::testing::{MakesHttpRequests, TestResponse};
+use laravel::time::ExactDuration;
 use laravel_core::clock::system_now;
 use serde_json::{Value, json};
 use workos::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 
+pub use self::payloads::{
+    FakeDirectory, FakeDirectoryUser, FakeGroup, FakeMembership, FakeOrganization, FakeSession,
+};
 use super::WorkOS;
+
+mod payloads;
 
 /// The client ID the fake uses while `WORKOS_CLIENT_ID` is unset.
 pub(crate) const CLIENT_ID: &str = "client_laravel_workos_fake";
@@ -86,6 +94,7 @@ impl FakeState {
             outage: AtomicBool::new(false),
             organizations: Mutex::default(),
             domains: Mutex::default(),
+            memberships: Mutex::default(),
             requests: Mutex::default(),
             next: AtomicU64::new(1),
         });
@@ -133,7 +142,8 @@ impl WorkOSFake {
 
     /// Signs `user` in as a browser would: opens `/login`, then follows AuthKit back to the
     /// callback with a code for `user`. Pass the response to `with_cookies_from` to make later
-    /// requests as them.
+    /// requests as them. The fake keeps `user` as WorkOS has them: their organization's role is
+    /// what refreshes carry until a membership webhook sent through the fake changes it.
     ///
     /// ```no_run
     /// # async fn example(app: laravel::Application) {
@@ -151,31 +161,19 @@ impl WorkOSFake {
     /// # Panics
     ///
     /// When `/login` doesn't redirect to AuthKit, as when the provider's routes aren't registered.
-    pub async fn sign_in(&self, app: &Application, user: FakeUser) -> TestResponse {
-        let login = app.get("/login").await;
-        let location = login.header("location").unwrap_or_else(|| {
-            panic!(
-                "`/login` didn't redirect to AuthKit: it answered {}",
-                login.status()
-            )
-        });
-        let authorize = url::Url::parse(location).unwrap_or_else(|_| {
-            panic!("`/login` redirected to `{location}`, which isn't AuthKit's URL")
-        });
-        let query: HashMap<String, String> = authorize.query_pairs().into_owned().collect();
-        let callback =
-            url::Url::parse(&query["redirect_uri"]).expect("AuthKit's redirect_uri is a URL");
-        let code = self
-            .state
-            .store
-            .issue_code(user, query.get("code_challenge").cloned());
-        let path = format!("{}?code={code}&state={}", callback.path(), query["state"]);
-        app.get(path).with_cookies_from(&login).await
+    pub fn sign_in<'a>(&'a self, app: &'a Application, user: FakeUser) -> FakeSignIn<'a> {
+        FakeSignIn {
+            fake: self,
+            app,
+            user,
+            browser: None,
+        }
     }
 
     /// A webhook delivery of `event`, with `data` as the event's object: a [`FakeUser`] for the
-    /// `user.*` events, or the JSON WorkOS documents for the others. Await `send` to post it,
-    /// signed, to the application's `/workos/webhook`.
+    /// `user.*` events, a [`FakeMembership`], [`FakeDirectoryUser`], [`FakeGroup`],
+    /// [`FakeDirectory`], [`FakeOrganization`] or [`FakeSession`] for the others, or any JSON.
+    /// Await `send` to post it, signed, to the application's `/workos/webhook`.
     ///
     /// ```no_run
     /// # async fn example(app: laravel::Application) {
@@ -199,6 +197,8 @@ impl WorkOSFake {
                 .workos
                 .webhook_secret()
                 .unwrap_or_else(|_| WEBHOOK_SECRET.to_owned()),
+            age: Duration::ZERO,
+            store: Arc::clone(&self.state.store),
         }
     }
 
@@ -295,6 +295,82 @@ impl WorkOSFake {
     /// When no session was revoked.
     pub fn assert_session_revoked(&self) {
         self.assert_sent(|request| request.path == "/user_management/sessions/revoke");
+    }
+}
+
+/// A sign-in from [`WorkOSFake::sign_in`]: await it for the callback's response.
+#[must_use = "await the sign-in, as in `workos.sign_in(&app, user).await`"]
+pub struct FakeSignIn<'a> {
+    fake: &'a WorkOSFake,
+    app: &'a Application,
+    user: FakeUser,
+    browser: Option<&'a TestResponse>,
+}
+
+impl<'a> FakeSignIn<'a> {
+    /// Signs in from the browser that got `response`, as a guest whom a page sent to `/login`:
+    /// its session comes along, so the sign-in lands on the page the guest wanted.
+    ///
+    /// ```no_run
+    /// # async fn example(app: laravel::Application) {
+    /// # use laravel::testing::prelude::*;
+    /// use laravel_workos::FakeUser;
+    ///
+    /// let workos = laravel_workos::fake();
+    /// let guest = app.get("/settings").await;
+    /// workos
+    ///     .sign_in(&app, FakeUser::new("user_01"))
+    ///     .with_cookies_from(&guest)
+    ///     .await
+    ///     .assert_redirect_to("/settings");
+    /// # }
+    /// ```
+    pub fn with_cookies_from(mut self, response: &'a TestResponse) -> Self {
+        self.browser = Some(response);
+        self
+    }
+
+    async fn run(self) -> TestResponse {
+        let mut login = self.app.get("/login");
+        if let Some(browser) = self.browser {
+            login = login.with_cookies_from(browser);
+        }
+        let login = login.await;
+        let location = login.header("location").unwrap_or_else(|| {
+            panic!(
+                "`/login` didn't redirect to AuthKit: it answered {}",
+                login.status()
+            )
+        });
+        let authorize = url::Url::parse(location).unwrap_or_else(|_| {
+            panic!("`/login` redirected to `{location}`, which isn't AuthKit's URL")
+        });
+        let query: HashMap<String, String> = authorize.query_pairs().into_owned().collect();
+        let callback =
+            url::Url::parse(&query["redirect_uri"]).expect("AuthKit's redirect_uri is a URL");
+        let store = &self.fake.state.store;
+        if let Some((organization, role)) = &self.user.organization {
+            lock(&store.memberships).insert(
+                (self.user.id.clone(), organization.clone()),
+                Some(role.clone()),
+            );
+        }
+        let code = store.issue_code(self.user, query.get("code_challenge").cloned());
+        let path = format!("{}?code={code}&state={}", callback.path(), query["state"]);
+        let mut request = self.app.get(path);
+        if let Some(browser) = self.browser {
+            request = request.with_cookies_from(browser);
+        }
+        request.with_cookies_from(&login).await
+    }
+}
+
+impl<'a> IntoFuture for FakeSignIn<'a> {
+    type Output = TestResponse;
+    type IntoFuture = Pin<Box<dyn Future<Output = TestResponse> + Send + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.run())
     }
 }
 
@@ -459,22 +535,41 @@ fn user_json(user: &FakeUser) -> Value {
     })
 }
 
-/// A webhook delivery from [`WorkOSFake::webhook`], signed when it's sent.
+/// A webhook delivery from [`WorkOSFake::webhook`], signed when it's sent, with the
+/// application's `WORKOS_WEBHOOK_SECRET`, or the fake's own while it's unset.
 ///
 /// ```no_run
 /// # async fn example(app: laravel::Application) {
+/// # use laravel::testing::prelude::*;
+/// use laravel_workos::FakeSession;
+///
 /// let workos = laravel_workos::fake();
-/// let delivery = workos.webhook("session.revoked", serde_json::json!({ "id": "session_01" })).id("event_01");
-/// delivery.clone().send(&app).await;   // WorkOS retries: the same event, again
-/// delivery.send(&app).await;
+/// let delivery = workos.webhook("session.revoked", FakeSession::new("session_01", "user_01")).id("event_01");
+/// delivery.clone().send(&app).await.assert_ok();   // WorkOS retries: the same event, again
+/// delivery.send(&app).await.assert_ok();
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FakeWebhook {
     id: String,
     event: String,
     data: Value,
     secret: String,
+    /// How long before it's sent the delivery is signed.
+    age: Duration,
+    store: Arc<Store>,
+}
+
+impl std::fmt::Debug for FakeWebhook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FakeWebhook")
+            .field("id", &self.id)
+            .field("event", &self.event)
+            .field("data", &self.data)
+            .field("age", &self.age)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FakeWebhook {
@@ -486,6 +581,48 @@ impl FakeWebhook {
     #[must_use]
     pub fn id(mut self, id: &str) -> Self {
         id.clone_into(&mut self.id);
+        self
+    }
+
+    /// Signs the delivery `age` before it's sent, by the application's clock, as a delivery
+    /// someone kept and sent again later would be: older than `WORKOS_WEBHOOK_TOLERANCE`, it's
+    /// refused with [`Error::StaleSignature`](crate::Error::StaleSignature).
+    ///
+    /// ```no_run
+    /// # async fn example(app: laravel::Application) {
+    /// # use laravel::testing::prelude::*;
+    /// use laravel::time::ToSpan;
+    /// use laravel_workos::FakeUser;
+    ///
+    /// laravel_workos::fake()
+    ///     .webhook("user.created", FakeUser::new("user_01"))
+    ///     .signed_ago(10.minutes())
+    ///     .send(&app)
+    ///     .await
+    ///     .assert_bad_request();
+    /// # }
+    /// ```
+    pub fn signed_ago(mut self, age: impl Into<ExactDuration>) -> Self {
+        self.age = *age.into();
+        self
+    }
+
+    /// Signs the delivery with `secret` instead of the application's, as someone who doesn't
+    /// know it would: it's refused with [`Error::InvalidSignature`](crate::Error::InvalidSignature).
+    ///
+    /// ```no_run
+    /// # async fn example(app: laravel::Application) {
+    /// # use laravel::testing::prelude::*;
+    /// laravel_workos::fake()
+    ///     .webhook("user.created", laravel_workos::FakeUser::new("user_01"))
+    ///     .signed_with("whsec_someone_else")
+    ///     .send(&app)
+    ///     .await
+    ///     .assert_bad_request();
+    /// # }
+    /// ```
+    pub fn signed_with(mut self, secret: &str) -> Self {
+        secret.clone_into(&mut self.secret);
         self
     }
 
@@ -511,7 +648,9 @@ impl FakeWebhook {
     }
 
     /// Posts the delivery to `app`'s `/workos/webhook`, with a `WorkOS-Signature` made now, by
-    /// the application's clock.
+    /// the application's clock. A membership webhook changes what the fake's refreshes carry from
+    /// then on, as WorkOS's would: an active membership's role, and for one that isn't, a refused
+    /// refresh of a session in its organization.
     ///
     /// ```no_run
     /// # async fn example(app: laravel::Application) {
@@ -524,10 +663,13 @@ impl FakeWebhook {
     /// # }
     /// ```
     pub async fn send(self, app: &Application) -> TestResponse {
+        if self.event.starts_with("organization_membership.") {
+            self.store.membership_changed(&self.event, &self.data);
+        }
         // By `app`'s clock, which a test may have moved, as the route checks the signature by it.
         let now = app.scope(async || system_now()).await;
         let body = self.body_at(now);
-        let timestamp = millis(now).to_string();
+        let timestamp = millis(now.checked_sub(self.age).unwrap_or(UNIX_EPOCH)).to_string();
         let signature = workos::compute_webhook_signature(&self.secret, &timestamp, &body);
         app.post("/workos/webhook")
             .header("content-type", "application/json")
@@ -586,6 +728,9 @@ struct Store {
     organizations: Mutex<HashMap<String, String>>,
     /// Each verified domain, with its organization's id.
     domains: Mutex<Vec<(String, String)>>,
+    /// Each user's role in an organization, by their WorkOS id and its, or `None` once they've
+    /// left it, as sign-ins and membership webhooks told the fake.
+    memberships: Mutex<HashMap<(String, String), Option<String>>>,
     requests: Mutex<Vec<FakeRequest>>,
     next: AtomicU64,
 }
@@ -593,6 +738,22 @@ struct Store {
 impl Store {
     fn next(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A membership webhook's change, as WorkOS has it from then on.
+    fn membership_changed(&self, event: &str, data: &Value) {
+        let (Some(user), Some(organization)) =
+            (data["user_id"].as_str(), data["organization_id"].as_str())
+        else {
+            return;
+        };
+        let role = data["role"]["slug"]
+            .as_str()
+            .filter(|_| data["status"] == "active" && event != "organization_membership.deleted");
+        lock(&self.memberships).insert(
+            (user.to_owned(), organization.to_owned()),
+            role.map(str::to_owned),
+        );
     }
 
     fn issue_code(&self, user: FakeUser, challenge: Option<String>) -> String {
@@ -774,6 +935,18 @@ impl Store {
                     grant.user.organization.clone(),
                 ) {
                     grant.user.organization = Some((organization.to_owned(), role));
+                }
+                // The role WorkOS has now, which a membership webhook may have changed.
+                if let Some((organization, role)) = &mut grant.user.organization {
+                    match lock(&self.memberships)
+                        .get(&(grant.user.id.clone(), organization.clone()))
+                    {
+                        Some(Some(now)) => now.clone_into(role),
+                        Some(None) => {
+                            return refused("The user is no longer a member of the organization.");
+                        }
+                        None => {}
+                    }
                 }
                 grant
             }

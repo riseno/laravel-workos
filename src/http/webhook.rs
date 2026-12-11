@@ -1,3 +1,5 @@
+use std::time::{Duration, UNIX_EPOCH};
+
 use laravel::http::{Json, Request};
 use laravel_core::clock::system_now;
 use serde_json::{Value, json};
@@ -30,8 +32,12 @@ pub async fn webhook(request: Request) -> laravel::Result<Json<Value>> {
     let signature = request
         .header("workos-signature")
         .ok_or_else(|| Error::InvalidSignature("there's no WorkOS-Signature header".to_owned()))?;
+    let tolerance = workos.config().webhook_tolerance.into();
+    if let Some(age) = age(signature).filter(|age| *age > tolerance) {
+        return Err(Error::StaleSignature(age.as_secs()).into());
+    }
     WebhookVerifier::new(secret)
-        .with_tolerance(workos.config().webhook_tolerance.into())
+        .with_tolerance(tolerance)
         .with_clock(system_now)
         .verify_payload(signature, body)
         .map_err(|error| {
@@ -45,4 +51,16 @@ pub async fn webhook(request: Request) -> laravel::Result<Json<Value>> {
         ProcessWebhook { id: event.id }.dispatch().await?;
     }
     Ok(Json(json!({ "received": true })))
+}
+
+/// How far from now, by the application's clock, the `WorkOS-Signature` says it was signed, in
+/// either direction; `None` for a header the SDK refuses anyway.
+fn age(signature: &str) -> Option<Duration> {
+    let (timestamp, _) = workos::parse_webhook_signature_header(signature).ok()?;
+    let signed = UNIX_EPOCH.checked_add(Duration::from_millis(timestamp.parse().ok()?))?;
+    let now = system_now();
+    Some(
+        now.duration_since(signed)
+            .unwrap_or_else(|ahead| ahead.duration()),
+    )
 }

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken};
+use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken, UserProvider};
 use laravel::db::{self, values};
 use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
@@ -215,7 +215,12 @@ fn new_database() -> (String, Database) {
 /// The provider as the tests register it: with `organizations`, directory groups `Admins` and
 /// `Engineering` give `admin` and `member`.
 pub fn provider() -> WorkOSServiceProvider<User> {
-    let provider = WorkOSServiceProvider::<User>::new();
+    provider_of::<User>()
+}
+
+/// The tests' provider for another user model.
+pub fn provider_of<U: HasWorkOSId>() -> WorkOSServiceProvider<U> {
+    let provider = WorkOSServiceProvider::<U>::new();
     #[cfg(feature = "organizations")]
     let provider = provider
         .group_role("Admins", "admin")
@@ -224,11 +229,14 @@ pub fn provider() -> WorkOSServiceProvider<User> {
 }
 
 /// Instance `server`'s configuration, on `url`, with `provider`.
-pub fn configure(
+pub fn configure<U: HasWorkOSId>(
     url: &str,
     server: usize,
-    provider: WorkOSServiceProvider<User>,
-) -> ApplicationBuilder {
+    provider: WorkOSServiceProvider<U>,
+) -> ApplicationBuilder
+where
+    model::Users<U>: UserProvider,
+{
     let provider = std::sync::Mutex::new(Some(provider));
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -242,17 +250,16 @@ pub fn configure(
         .with_migrations(migrations())
         .with_providers(move |providers| {
             #[cfg(feature = "organizations")]
-            providers.add(laravel_organization::OrganizationServiceProvider::<User>::new());
+            providers.add(laravel_organization::OrganizationServiceProvider::<U>::new());
             let provider = provider
                 .lock()
                 .unwrap()
                 .take()
-                .unwrap_or_else(self::provider);
+                .unwrap_or_else(provider_of::<U>);
             providers.add(provider);
         })
         .with_auth(|auth, _| {
-            auth.session::<model::Users<User>>()
-                .discover("laravel_workos");
+            auth.session::<model::Users<U>>().discover("laravel_workos");
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
@@ -298,14 +305,34 @@ pub async fn cluster(n: usize) -> Cluster {
     cluster_with(n, |_| provider()).await
 }
 
-/// `n` instances on a new, migrated database, each with the provider `provider(i)` gives.
-pub async fn cluster_with(
+/// `n` instances on a new, migrated database, each with the provider `provider(i)` gives, for
+/// `User` or another user model.
+pub async fn cluster_with<U: HasWorkOSId>(
     n: usize,
-    provider: impl Fn(usize) -> WorkOSServiceProvider<User>,
-) -> Cluster {
+    provider: impl Fn(usize) -> WorkOSServiceProvider<U>,
+) -> Cluster
+where
+    model::Users<U>: UserProvider,
+{
+    cluster_with_env(n, provider, &[]).await
+}
+
+/// `n` instances as [`cluster_with`] makes them, with environment variables of their own.
+pub async fn cluster_with_env<U: HasWorkOSId>(
+    n: usize,
+    provider: impl Fn(usize) -> WorkOSServiceProvider<U>,
+    env: &[(&str, &str)],
+) -> Cluster
+where
+    model::Users<U>: UserProvider,
+{
     let (url, database) = new_database();
     let apps: Vec<Application> = (0..n)
-        .map(|i| configure(&url, i, provider(i)).create())
+        .map(|i| {
+            configure(&url, i, provider(i))
+                .with_envs(env.iter().copied())
+                .create()
+        })
         .collect();
     apps[0]
         .command("migrate:fresh --force")

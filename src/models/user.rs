@@ -51,19 +51,21 @@ mod private {
     impl Sealed for u64 {}
 }
 
-/// With the `organizations` feature, the user is also laravel-organization's member.
+/// With the `organizations` feature, the user is also laravel-organization's member: without
+/// `impl laravel_organization::HasOrganizations for User {}`, the compiler says it's "required for
+/// `User` to implement `OrganizationsFeature`".
 #[cfg(feature = "organizations")]
 #[doc(hidden)]
-pub trait Member: laravel_organization::HasOrganizations {}
+pub trait OrganizationsFeature: laravel_organization::HasOrganizations {}
 #[cfg(feature = "organizations")]
-impl<U: laravel_organization::HasOrganizations> Member for U {}
+impl<U: laravel_organization::HasOrganizations> OrganizationsFeature for U {}
 
 /// With the `organizations` feature, the user is also laravel-organization's member.
 #[cfg(not(feature = "organizations"))]
 #[doc(hidden)]
-pub trait Member {}
+pub trait OrganizationsFeature {}
 #[cfg(not(feature = "organizations"))]
-impl<U> Member for U {}
+impl<U> OrganizationsFeature for U {}
 
 /// The application's user, linked to their WorkOS user by the `workos_id` column. Implement it
 /// with an empty `impl`:
@@ -96,7 +98,7 @@ impl<U> Member for U {}
 /// ```
 ///
 /// With the `organizations` feature, the user is laravel-organization's `HasOrganizations` too.
-pub trait HasWorkOSId: Authenticatable + Model<Key: UserKey> + Member {
+pub trait HasWorkOSId: Authenticatable + Model<Key: UserKey> + OrganizationsFeature {
     /// Their WorkOS user's id, `user_...`: the `workos_id` column. `None` until they sign in,
     /// for a user Directory Sync made.
     ///
@@ -122,39 +124,81 @@ pub trait HasWorkOSId: Authenticatable + Model<Key: UserKey> + Member {
         find_where::<Self>("workos_id", id.to_owned())
     }
 
-    /// The local user for a person WorkOS describes, made or brought up to date: on each sign-in,
-    /// and for each user Directory Sync provisions.
+    /// Makes the local user for someone WorkOS describes who has no account here yet: on their
+    /// first sign-in, or when Directory Sync provisions them. The package decided that no account
+    /// is theirs: none has their WorkOS id, and none it may link has their address.
     ///
-    /// It finds them by `workos_id`, else by their email when WorkOS says it's verified and the
-    /// account's own `email_verified_at` is set (and links them), else creates them; then writes
-    /// the columns the model has among `workos_id`, `email`, `name`, `first_name`, `last_name`,
-    /// `avatar` and `email_verified_at`. The writes go straight to the table, so they dispatch no
-    /// model events; override it with `create!` and `update!` when listeners of your own need them:
+    /// By default it writes the columns the model has among `workos_id`, `email`, `name`,
+    /// `first_name`, `last_name`, `avatar` and `email_verified_at`, straight to the table, so no
+    /// model events. Override it, and [`update_from_workos`](Self::update_from_workos), with
+    /// `create!` and `update!` when listeners of yours need them:
     ///
     /// ```no_run
     /// # use laravel::model::model;
-    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub name: String, pub email: String, pub workos_id: Option<String>, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub name: String, pub email: String, pub avatar: Option<String>, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
     /// use laravel::model::{create, update};
     /// use laravel_workos::{HasWorkOSId, Profile};
-    /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
     ///
     /// impl HasWorkOSId for User {
-    ///     async fn sync_from_workos(profile: &Profile) -> laravel::Result<Self> {
-    ///         if let Some(mut user) = User::first_where(User::email.eq(&profile.email)).await? {
-    ///             update!(user { name: profile.name(), workos_id: profile.id.clone() }).await?;
-    ///             return Ok(user);
-    ///         }
-    ///         create!(User { name: profile.name(), email: &profile.email, workos_id: profile.id.clone() }).await
+    ///     async fn create_from_workos(profile: &Profile) -> laravel::Result<Self> {
+    ///         create!(User { name: profile.name(), email: &profile.email, avatar: profile.avatar.clone() }).await
+    ///     }
+    ///
+    ///     async fn update_from_workos(self, profile: &Profile) -> laravel::Result<Self> {
+    ///         let mut user = self;
+    ///         update!(user { name: profile.name(), email: &profile.email, avatar: profile.avatar.clone() }).await?;
+    ///         Ok(user)
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Whatever it writes, the package then links the account to the WorkOS user (`workos_id`)
+    /// and sets `email_verified_at` as WorkOS verified the address, since those two decide who
+    /// signs in to it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::UserModel`] when the model has a required column a WorkOS user can't
+    /// fill, such as a `password` that isn't an `Option`, and when the database refuses a write.
+    fn create_from_workos(profile: &Profile) -> impl Future<Output = laravel::Result<Self>> + Send {
+        create(profile.clone())
+    }
+
+    /// Brings the account the package found for someone WorkOS describes up to date: on each
+    /// sign-in, each `user.updated`, and each directory event about them. The package chose the
+    /// account: the one with their WorkOS id, else one whose address WorkOS verified and whose own
+    /// `email_verified_at` is set, and for a WorkOS user never one linked to another.
+    ///
+    /// By default it writes the columns [`create_from_workos`](Self::create_from_workos) writes,
+    /// straight to the table. Override both for model events. Whatever it writes, the package
+    /// then keeps the account's link and sets or clears `email_verified_at` as WorkOS verified its
+    /// new address.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub name: String, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
+    /// use laravel::model::update;
+    /// use laravel_workos::{HasWorkOSId, Profile};
+    ///
+    /// impl HasWorkOSId for User {
+    ///     async fn update_from_workos(self, profile: &Profile) -> laravel::Result<Self> {
+    ///         let mut user = self;
+    ///         update!(user { name: profile.name(), email: &profile.email }).await?;
+    ///         Ok(user)
     ///     }
     /// }
     /// ```
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::UserModel`] when the model has a required column a WorkOS user can't
-    /// fill, such as a `password` that isn't an `Option`, and when the database refuses a write.
-    fn sync_from_workos(profile: &Profile) -> impl Future<Output = laravel::Result<Self>> + Send {
-        sync(profile.clone())
+    /// Fails when the database refuses the write, as when another account has the new address.
+    fn update_from_workos(
+        self,
+        profile: &Profile,
+    ) -> impl Future<Output = laravel::Result<Self>> + Send {
+        update(self, profile.clone())
     }
 }
 
@@ -300,17 +344,26 @@ async fn find_where<U: Model>(
         .await
 }
 
-async fn sync<U: HasWorkOSId>(profile: Profile) -> laravel::Result<U> {
+/// The local user for a person WorkOS describes, found as [`find_for`] finds them and brought up
+/// to date with [`HasWorkOSId::update_from_workos`], else made with
+/// [`HasWorkOSId::create_from_workos`]; then [`keep`] puts back the link and the verification, so
+/// an application's own writes can't link an account the package wouldn't.
+pub(crate) async fn sync<U: HasWorkOSId>(profile: Profile) -> laravel::Result<U> {
     if let Some(user) = find_for::<U>(&profile).await? {
-        return update(user, &profile).await;
+        return updated(user, &profile).await;
     }
     // In a savepoint, so a duplicate's failure leaves a transaction around it usable, as
     // PostgreSQL's doesn't stay after a failed statement.
-    match db::transaction(async |_| create::<U>(&profile).await).await {
+    match db::transaction(async |_| {
+        let user = U::create_from_workos(&profile).await?;
+        keep(user, None, &profile).await
+    })
+    .await
+    {
         Ok(user) => Ok(user),
         // Another request made them first, as when a sign-in and a webhook arrive at once.
         Err(error) => match find_for::<U>(&profile).await? {
-            Some(user) => update(user, &profile).await,
+            Some(user) => updated(user, &profile).await,
             None if has_column::<U>("email")
                 && find_where::<U>("email", profile.email.clone())
                     .await?
@@ -321,6 +374,58 @@ async fn sync<U: HasWorkOSId>(profile: Profile) -> laravel::Result<U> {
             None => Err(error),
         },
     }
+}
+
+async fn updated<U: HasWorkOSId>(user: U, profile: &Profile) -> laravel::Result<U> {
+    let before = (user.workos_id(), text_column(&user, "email"));
+    let user = user.update_from_workos(profile).await?;
+    keep(user, Some(before), profile).await
+}
+
+/// Writes back what decides who signs in to the account, whatever the application's
+/// `create_from_workos` or `update_from_workos` wrote: its link, the WorkOS user it had (`before`)
+/// or else the profile's, and `email_verified_at`, set when WorkOS verified the address the
+/// account has now, and cleared when it just took one nobody verified.
+async fn keep<U: HasWorkOSId>(
+    user: U,
+    before: Option<(Option<String>, Option<String>)>,
+    profile: &Profile,
+) -> laravel::Result<U> {
+    let (linked, previous) = before.unwrap_or_default();
+    let link = linked.or_else(|| profile.id.clone());
+    let link = (has_column::<U>("workos_id") && user.workos_id() != link).then_some(link);
+    let address = text_column(&user, "email").map(|email| email.to_lowercase());
+    let verified_at = if has_column::<U>("email_verified_at")
+        && address.as_deref() == Some(profile.email.as_str())
+    {
+        let verified = email_verified(&user);
+        let new = previous.is_none_or(|previous| previous.to_lowercase() != profile.email);
+        if profile.email_verified && !verified {
+            Some(Some(laravel::now().timestamp()))
+        } else if !profile.email_verified && verified && new {
+            Some(None)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if link.is_none() && verified_at.is_none() {
+        return Ok(user);
+    }
+    let mut values = Values::new();
+    if let Some(link) = link {
+        values = values.set("workos_id", link);
+    }
+    if let Some(verified_at) = verified_at {
+        values = values.set("email_verified_at", verified_at);
+    }
+    let key = key_of(&user);
+    db::table(U::META.table)
+        .filter(col(U::META.key.name()).eq(key))
+        .update(values)
+        .await?;
+    Ok(find::<U>(key).await?.unwrap_or(user))
 }
 
 /// The user a profile is: by WorkOS id, else by a verified email address, of an account whose own
@@ -345,13 +450,17 @@ async fn find_for<U: HasWorkOSId>(profile: &Profile) -> laravel::Result<Option<U
 
 /// The accounts whose address is `email`, a lowercase one. The database finds them, and they're
 /// compared here too, as a collation that ignores accents, MySQL's default, finds
-/// `dana@acme.example` for `dana@acmé.example`, someone else's address.
+/// `dana@acme.example` for `dana@acmé.example`, someone else's address. Read with a lock, so a
+/// directory event waits here for a sign-in of the same person on another server to commit, and
+/// then reads what it did: MySQL's transactions would otherwise go on with a snapshot from before
+/// it, and leave the sign-in's role where the directory's should win.
 pub(crate) async fn accounts_with<U: Model>(email: &str) -> laravel::Result<Vec<U>> {
     if !has_column::<U>("email") {
         return Ok(Vec::new());
     }
     let accounts = db::table(U::META.table)
         .filter(col("email").eq(email.to_owned()))
+        .lock_for_update()
         .get::<U>()
         .await?;
     Ok(accounts
@@ -376,8 +485,9 @@ pub(crate) fn email_verified<U: Model>(user: &U) -> bool {
         })
 }
 
-/// The profile's columns that the model has.
-fn values_of<U: Model>(profile: &Profile, existing: Option<&U>) -> Values {
+/// The profile's columns that the model has, as [`HasWorkOSId`]'s defaults write them; a new
+/// account's `email_verified_at` too, which [`keep`] sets for an existing one.
+fn values_of<U: Model>(profile: &Profile, new: bool) -> Values {
     let mut values = Values::new();
     let now = laravel::now().timestamp();
     if let Some(id) = &profile.id
@@ -396,17 +506,8 @@ fn values_of<U: Model>(profile: &Profile, existing: Option<&U>) -> Values {
             values = values.set(column, value);
         }
     }
-    if has_column::<U>("email_verified_at") {
-        if profile.email_verified && !existing.is_some_and(email_verified) {
-            values = values.set("email_verified_at", now);
-        }
-        // An address WorkOS hasn't verified doesn't keep the verification of the one it replaces.
-        let changed = existing.is_some_and(|user| {
-            text_column(user, "email").is_none_or(|email| email.to_lowercase() != profile.email)
-        });
-        if !profile.email_verified && changed {
-            values = values.set("email_verified_at", None::<Timestamp>);
-        }
+    if new && profile.email_verified && has_column::<U>("email_verified_at") {
+        values = values.set("email_verified_at", now);
     }
     if let Some(stamp) = &U::META.updated_at {
         values = values.set(stamp.name, now);
@@ -425,13 +526,14 @@ const WRITTEN: [&str; 7] = [
     "email_verified_at",
 ];
 
-async fn create<U: HasWorkOSId>(profile: &Profile) -> laravel::Result<U> {
-    let mut values = values_of::<U>(profile, None);
+/// [`HasWorkOSId::create_from_workos`]'s default.
+async fn create<U: HasWorkOSId>(profile: Profile) -> laravel::Result<U> {
+    let mut values = values_of::<U>(&profile, true);
     if let Some(missing) = U::META.columns.iter().find(|field| {
         field.required && !WRITTEN.contains(&field.name) && field.name != U::META.key.name()
     }) {
         return Err(Error::UserModel(format!(
-            "`{}` needs `{}` on every create, which a WorkOS user doesn't have: make the field an `Option` and the column nullable, or implement `HasWorkOSId::sync_from_workos` to fill it",
+            "`{}` needs `{}` on every create, which a WorkOS user doesn't have: make the field an `Option` and the column nullable, or implement `HasWorkOSId::create_from_workos` to fill it",
             U::META.name, missing.name
         ))
         .into());
@@ -447,17 +549,12 @@ async fn create<U: HasWorkOSId>(profile: &Profile) -> laravel::Result<U> {
         .ok_or_else(|| laravel::Error::msg(format!("the new `{}` {key} disappeared", U::META.name)))
 }
 
-async fn update<U: HasWorkOSId>(user: U, profile: &Profile) -> laravel::Result<U> {
+/// [`HasWorkOSId::update_from_workos`]'s default.
+async fn update<U: HasWorkOSId>(user: U, profile: Profile) -> laravel::Result<U> {
     let key = key_of(&user);
-    // A user linked already keeps their link, so another WorkOS user with their email can't take
-    // the account over.
-    let mut profile = profile.clone();
-    if user.workos_id().is_some() {
-        profile.id = None;
-    }
     db::table(U::META.table)
         .filter(col(U::META.key.name()).eq(key))
-        .update(values_of(&profile, Some(&user)))
+        .update(values_of::<U>(&profile, false))
         .await?;
     Ok(find::<U>(key).await?.unwrap_or(user))
 }

@@ -9,4 +9,4 @@ pub(crate) mod webhook_event;
 
 #[cfg(feature = "organizations")]
 pub use self::organization::WorkOSOrganization;
-pub use self::user::{HasWorkOSId, Profile, UserKey};
+pub use self::user::{HasWorkOSId, OrganizationsFeature, Profile, UserKey};

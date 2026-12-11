@@ -3,13 +3,14 @@ use std::pin::Pin;
 #[cfg(feature = "organizations")]
 use std::sync::Arc;
 
-use laravel::auth::RedirectIfAuthenticated;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
+use crate::config::CALLBACK;
 use crate::console::Prune;
-use crate::models::user::{accounts_with, email_verified, find, key_of};
+use crate::http::RedirectIfSignedIn;
+use crate::models::user::{accounts_with, email_verified, find, key_of, sync};
 use crate::{
     Error, HasWorkOSId, Profile, ValidateSessionWithWorkOS, WorkOS, WorkOSConfig, authenticate,
     login, logout, register, webhook,
@@ -40,7 +41,7 @@ pub(crate) type ChooseOwner = Arc<
 /// use laravel::model;
 /// use laravel_workos::WorkOSServiceProvider;
 /// # use laravel::model::model;
-/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
 /// # impl laravel_workos::HasWorkOSId for User {}
 /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
 ///
@@ -59,6 +60,7 @@ pub struct WorkOSServiceProvider<U> {
     #[cfg(feature = "organizations")]
     choose_owner: Option<ChooseOwner>,
     delete_deprovisioned: bool,
+    webhooks: bool,
     users: PhantomData<fn() -> U>,
 }
 
@@ -68,7 +70,7 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
     ///
     /// ```no_run
     /// # use laravel::model::model;
-    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
     /// # impl laravel_workos::HasWorkOSId for User {}
     /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
     /// let provider = laravel_workos::WorkOSServiceProvider::<User>::new();
@@ -81,6 +83,7 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
             #[cfg(feature = "organizations")]
             choose_owner: None,
             delete_deprovisioned: false,
+            webhooks: true,
             users: PhantomData,
         }
     }
@@ -92,7 +95,7 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
     ///
     /// ```no_run
     /// # use laravel::model::model;
-    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
     /// # impl laravel_workos::HasWorkOSId for User {}
     /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
     /// let provider = laravel_workos::WorkOSServiceProvider::<User>::new()
@@ -112,13 +115,13 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
     /// Chooses who owns a WorkOS organization's laravel-organization `Organization`, with the
     /// `organizations` feature, each time it needs an owner: when it's made, or brought back after
     /// everyone left, with `members` the person joining; and when its owner leaves, with `members`
-    /// the ones who stay. Return a user's key, a member or not, or `None` for the package's
-    /// choice: the person joining, or the member with the highest role, and with nobody left the
-    /// organization is trashed.
+    /// the ones who stay. Return a user's key, the model's own (`u64` or `i64`) or a member's
+    /// `user_id`, a member or not, or `None` for the package's choice: the person joining, or the
+    /// member with the highest role, and with nobody left the organization is trashed.
     ///
     /// ```no_run
     /// # use laravel::model::model;
-    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
     /// # impl laravel_workos::HasWorkOSId for User {}
     /// # impl laravel_organization::HasOrganizations for User {}
     /// // The user WorkOS's metadata names owns the organization, else the package's choice.
@@ -134,18 +137,19 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
     /// A key with no user is an [`Error::InvalidConfig`], which fails the sign-in or webhook.
     #[cfg(feature = "organizations")]
     #[must_use]
-    pub fn choose_owner_using<F, Fut>(mut self, choose: F) -> Self
+    pub fn choose_owner_using<F, Fut, K>(mut self, choose: F) -> Self
     where
         F: Fn(workos::Organization, Vec<laravel_organization::Member>) -> Fut
             + Send
             + Sync
             + 'static,
-        Fut: Future<Output = laravel::Result<Option<i64>>> + Send + 'static,
+        Fut: Future<Output = laravel::Result<Option<K>>> + Send + 'static,
+        K: crate::UserKey,
     {
         self.choose_owner = Some(Arc::new(move |organization, members| {
             let chosen = choose(organization, members);
             Box::pin(async move {
-                let Some(key) = chosen.await? else {
+                let Some(key) = chosen.await?.map(crate::UserKey::to_i64) else {
                     return Ok(None);
                 };
                 if find::<U>(key).await?.is_none() {
@@ -166,7 +170,7 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
     ///
     /// ```no_run
     /// # use laravel::model::model;
-    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
     /// # impl laravel_workos::HasWorkOSId for User {}
     /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
     /// let provider = laravel_workos::WorkOSServiceProvider::<User>::new().delete_deprovisioned_users();
@@ -174,6 +178,26 @@ impl<U: HasWorkOSId> WorkOSServiceProvider<U> {
     #[must_use]
     pub const fn delete_deprovisioned_users(mut self) -> Self {
         self.delete_deprovisioned = true;
+        self
+    }
+
+    /// Turns `/workos/webhook` off, for an application that only signs users in through AuthKit
+    /// and never receives webhooks, so production boots without `WORKOS_WEBHOOK_SECRET`.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_workos::HasWorkOSId for User {}
+    /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
+    /// let provider = laravel_workos::WorkOSServiceProvider::<User>::new().without_webhooks();
+    /// ```
+    ///
+    /// Webhooks are how WorkOS tells the application what changed: without them Directory Sync
+    /// never runs, memberships and roles change only when their members sign in, and a session
+    /// revoked at WorkOS lasts until its access token's next refresh.
+    #[must_use]
+    pub const fn without_webhooks(mut self) -> Self {
+        self.webhooks = false;
         self
     }
 }
@@ -200,17 +224,25 @@ impl<U: HasWorkOSId> ServiceProvider for WorkOSServiceProvider<U> {
             delete_deprovisioned: self.delete_deprovisioned,
         });
         app.migrations().add(migrations());
-        app.routing().web(|route| {
-            route.middleware(RedirectIfAuthenticated).group(|route| {
+        // A redirect URL that doesn't work fails at boot; until then, the default's route.
+        let callback = app
+            .config()
+            .section::<WorkOSConfig>()
+            .callback_path()
+            .unwrap_or_else(|_| CALLBACK.to_owned());
+        app.routing().web(move |route| {
+            route.middleware(RedirectIfSignedIn).group(|route| {
                 route.get("/login", login);
                 route.get("/register", register);
             });
-            route.get("/authenticate", authenticate::<U>);
+            route.get(&callback, authenticate::<U>);
             route.post("/logout", logout::<U>);
         });
-        app.routing().routes(|route| {
-            route.post("/workos/webhook", webhook);
-        });
+        if self.webhooks {
+            app.routing().routes(|route| {
+                route.post("/workos/webhook", webhook);
+            });
+        }
         app.middleware().web(|web| {
             web.append(ValidateSessionWithWorkOS);
         });
@@ -233,11 +265,18 @@ impl<U: HasWorkOSId> ServiceProvider for WorkOSServiceProvider<U> {
             )
             .into());
         }
+        workos.callback_path()?;
         if config.app.env.is_production() {
+            let webhooks = self
+                .webhooks
+                .then_some(("WORKOS_WEBHOOK_SECRET", &workos.webhook_secret));
             for (name, value) in [
                 ("WORKOS_API_KEY", &workos.api_key),
                 ("WORKOS_CLIENT_ID", &workos.client_id),
-            ] {
+            ]
+            .into_iter()
+            .chain(webhooks)
+            {
                 if WorkOSConfig::value(value).is_none() {
                     return Err(Error::NotConfigured(name).into());
                 }
@@ -295,22 +334,22 @@ pub(crate) struct Users {
     #[cfg(feature = "organizations")]
     pub(crate) in_an_organization: fn(i64) -> BoxFuture<bool>,
     /// Makes the user a member of the organization, which the WorkOS organization of the id is
-    /// linked to, with the role, or takes them out with `None`.
+    /// linked to, with the role, or takes them out with `None`; with `false`, a member keeps the
+    /// role they have.
     #[cfg(feature = "organizations")]
     pub(crate) set_member: fn(
         String,
         laravel_organization::Organization,
         i64,
         Option<laravel_organization::Role>,
+        bool,
     ) -> BoxFuture<()>,
 }
 
 impl Users {
     fn of<U: HasWorkOSId>() -> Self {
         Self {
-            sync: |profile| {
-                Box::pin(async move { Ok(key_of(&U::sync_from_workos(&profile).await?)) })
-            },
+            sync: |profile| Box::pin(async move { Ok(key_of(&sync::<U>(profile).await?)) }),
             find_by_workos_id: |id| {
                 Box::pin(async move { Ok(U::find_by_workos_id(&id).await?.as_ref().map(key_of)) })
             },
@@ -341,24 +380,25 @@ impl Users {
                 })
             },
             #[cfg(feature = "organizations")]
-            set_member: |workos_id, organization, key, role| {
-                Box::pin(set_member::<U>(workos_id, organization, key, role))
+            set_member: |workos_id, organization, key, role, change| {
+                Box::pin(set_member::<U>(workos_id, organization, key, role, change))
             },
         }
     }
 }
 
 /// Makes the user a member of `organization`, which the WorkOS organization `workos_id` is linked
-/// to, with `role`, or takes them out with `None`. An owner who leaves hands the organization to
-/// the user `choose_owner_using` chooses, else the member with the highest role, or, with nobody,
-/// trashes it; joining a trashed one restores it, with the chosen user, else the joiner, as its
-/// owner.
+/// to, with `role`, or takes them out with `None`; with `change` false, a member keeps the role
+/// they have. An owner who leaves hands the organization to the user `choose_owner_using`
+/// chooses, else the member with the highest role, or, with nobody, trashes it; joining a trashed
+/// one restores it, with the chosen user, else the joiner, as its owner.
 #[cfg(feature = "organizations")]
 async fn set_member<U: HasWorkOSId>(
     workos_id: String,
     mut organization: laravel_organization::Organization,
     key: i64,
     role: Option<laravel_organization::Role>,
+    change: bool,
 ) -> laravel::Result<()> {
     use laravel_organization::{Member, OrganizationConfig, Role, Tenant as _};
 
@@ -431,7 +471,7 @@ async fn set_member<U: HasWorkOSId>(
         return Ok(());
     }
     match user.role_in(&organization).await? {
-        Some(current) if current == role => {}
+        Some(current) if current == role || !change => {}
         Some(_) => {
             organization.update_role(&user, role).await?;
         }

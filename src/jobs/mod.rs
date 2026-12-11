@@ -84,14 +84,19 @@ pub(crate) fn envelope(body: &str) -> Result<EventSchema, Error> {
     serde_json::from_value(event).map_err(|error| Error::InvalidWebhook(error.to_string()))
 }
 
-/// The event's data as the SDK's type for it.
+/// The event's data as the SDK's type for it; a refusal names the field it's about.
 fn data<T: DeserializeOwned>(event: &EventSchema) -> laravel::Result<T> {
     let mut data = Value::Object(event.data.clone().into_iter().collect());
     complete(&event.event, &mut data);
-    serde_json::from_value(data).map_err(|error| {
+    serde_path_to_error::deserialize(data).map_err(|error| {
+        let field = match error.path().to_string() {
+            path if path == "." => String::new(),
+            path => format!("`{path}`: "),
+        };
         Error::InvalidWebhook(format!(
-            "`{}` has data the SDK doesn't read: {error}",
-            event.event
+            "`{}` has data the SDK doesn't read: {field}{}",
+            event.event,
+            error.inner()
         ))
         .into()
     })
@@ -132,7 +137,6 @@ fn complete(event: &str, data: &mut Value) {
             ],
         ),
         event if event.starts_with("session.") => {
-            let ended = data.get("updated_at").cloned().unwrap_or_default();
             let status = if event == "session.revoked" {
                 "revoked"
             } else {
@@ -144,9 +148,11 @@ fn complete(event: &str, data: &mut Value) {
                     ("object", Value::from("session")),
                     ("auth_method", Value::from("unknown")),
                     ("status", Value::from(status)),
-                    ("expires_at", ended),
                 ],
             );
+            if let Some(ended) = data.get("updated_at").cloned() {
+                fill(data, &[("expires_at", ended)]);
+            }
         }
         event if event.starts_with("user.") => fill(data, &[("object", Value::from("user"))]),
         _ => {}

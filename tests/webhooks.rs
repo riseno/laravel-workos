@@ -9,8 +9,13 @@ use laravel::event;
 use laravel::model::create;
 use laravel::queue;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use laravel_workos::{
-    FakeUser, ProcessWebhook, UserCreated, UserDeleted, UserUpdated, WebhookReceived,
+    DirectoryGroupCreated, DirectoryGroupDeleted, DirectoryGroupUpdated, DirectoryUserAddedToGroup,
+    DirectoryUserCreated, DirectoryUserDeleted, DirectoryUserRemovedFromGroup,
+    DirectoryUserUpdated, FakeDirectory, FakeDirectoryUser, FakeGroup, FakeMembership, FakeSession,
+    FakeUser, MembershipCreated, MembershipDeleted, MembershipUpdated, ProcessWebhook,
+    SessionCreated, SessionRevoked, UserCreated, UserDeleted, UserUpdated, WebhookReceived,
 };
 use serde_json::json;
 
@@ -131,11 +136,24 @@ async fn signatures_that_dont_verify_are_refused_and_nothing_is_stored() {
     post(None).await.assert_status(400);
     post(Some(signed("whsec_someone_else", now)))
         .await
-        .assert_status(400);
-    // Older than the tolerance, three minutes: a replay of a delivery someone kept.
+        .assert_status(400)
+        .assert_error_where::<laravel_workos::Error>(|error| {
+            error
+                .to_string()
+                .contains("WORKOS_WEBHOOK_SECRET is this endpoint's secret")
+        });
+    // Older than the tolerance, three minutes: a replay of a delivery someone kept, or a clock
+    // that's off. The secret is right, so the message says to look at the time.
     post(Some(signed(WEBHOOK_SECRET, now - 10 * 60 * 1000)))
         .await
-        .assert_status(400);
+        .assert_status(400)
+        .assert_error_where::<laravel_workos::Error>(|error| {
+            let message = error.to_string();
+            matches!(error, laravel_workos::Error::StaleSignature(600))
+                && message.contains("clock")
+                && message.contains("WORKOS_WEBHOOK_TOLERANCE")
+                && !message.contains("WORKOS_WEBHOOK_SECRET")
+        });
     post(Some("t=1, v1=abc, v2=def".to_owned()))
         .await
         .assert_status(400);
@@ -367,4 +385,144 @@ async fn a_listener_that_fails_runs_again_on_the_retry() {
         1
     );
     assert!(stored(&cluster).await[0].1.is_some(), "it's processed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payload_the_sdk_cant_read_is_refused_with_the_field_it_needs() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+
+    workos
+        .webhook("session.revoked", json!({ "id": "session_01" }))
+        .send(cluster.app())
+        .await
+        .assert_status(400)
+        .assert_error_where::<laravel_workos::Error>(|error| error.to_string().contains("user_id"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fake_signs_deliveries_late_or_with_another_secret_to_test_refusals() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    let delivery = workos.webhook("user.created", FakeUser::new("user_01"));
+
+    delivery
+        .clone()
+        .signed_ago(10.minutes())
+        .send(cluster.app())
+        .await
+        .assert_status(400)
+        .assert_error_where::<laravel_workos::Error>(|error| {
+            matches!(error, laravel_workos::Error::StaleSignature(600))
+        });
+    delivery
+        .clone()
+        .signed_with("whsec_someone_else")
+        .send(cluster.app())
+        .await
+        .assert_status(400)
+        .assert_error_where::<laravel_workos::Error>(|error| {
+            matches!(error, laravel_workos::Error::InvalidSignature(_))
+        });
+    assert!(stored(&cluster).await.is_empty());
+
+    // Within the tolerance it goes through.
+    delivery
+        .signed_ago(1.minutes())
+        .send(cluster.app())
+        .await
+        .assert_ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fake_builds_the_data_of_every_event_the_package_handles() {
+    let cluster = cluster(1).await;
+    let workos = cluster
+        .fake(0)
+        .await
+        .verified_domain("org_fake", "example.com");
+    let events = cluster.run(async || event::fake()).await;
+    let send = async |event: &str, data: serde_json::Value| {
+        workos
+            .webhook(event, data)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    };
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_01").session("session_01"),
+        )
+        .await
+        .assert_redirect_to("/");
+
+    for event in ["user.created", "user.updated", "user.deleted"] {
+        send(event, FakeUser::new("user_01").into()).await;
+    }
+    let membership = FakeMembership::new("user_01", "org_fake").role("admin");
+    send(
+        "organization_membership.created",
+        membership.clone().pending().into(),
+    )
+    .await;
+    send("organization_membership.updated", membership.clone().into()).await;
+    send(
+        "organization_membership.deleted",
+        membership.inactive().into(),
+    )
+    .await;
+    let eve = FakeDirectoryUser::new("directory_user_eve").name("Eve Adams");
+    let admins = FakeGroup::new("directory_group_admins", "Admins");
+    send("dsync.user.created", eve.clone().into()).await;
+    send("dsync.group.created", admins.clone().into()).await;
+    send("dsync.group.user_added", admins.member(eve.clone())).await;
+    send("dsync.group.updated", admins.clone().into()).await;
+    send("dsync.group.user_removed", admins.member(eve.clone())).await;
+    send("dsync.group.deleted", admins.into()).await;
+    send("dsync.user.updated", eve.clone().suspended().into()).await;
+    send("dsync.user.deleted", eve.into()).await;
+    send(
+        "dsync.deleted",
+        FakeDirectory::new("directory_fake", "org_fake").into(),
+    )
+    .await;
+    send(
+        "session.created",
+        FakeSession::new("session_02", "user_01").into(),
+    )
+    .await;
+    send(
+        "session.revoked",
+        FakeSession::new("session_01", "user_01").into(),
+    )
+    .await;
+    #[cfg(feature = "organizations")]
+    for event in ["organization.updated", "organization.deleted"] {
+        send(
+            event,
+            laravel_workos::FakeOrganization::new("org_fake", "Fake Inc.").into(),
+        )
+        .await;
+    }
+
+    events.assert_dispatched::<UserCreated>();
+    events.assert_dispatched::<UserUpdated>();
+    events.assert_dispatched::<UserDeleted>();
+    events.assert_dispatched::<MembershipCreated>();
+    events.assert_dispatched::<MembershipUpdated>();
+    events.assert_dispatched::<MembershipDeleted>();
+    events.assert_dispatched_where::<DirectoryUserCreated>(|event| event.user_id.is_some());
+    events.assert_dispatched::<DirectoryUserUpdated>();
+    events.assert_dispatched::<DirectoryUserDeleted>();
+    events.assert_dispatched::<DirectoryGroupCreated>();
+    events.assert_dispatched::<DirectoryGroupUpdated>();
+    events.assert_dispatched::<DirectoryGroupDeleted>();
+    events.assert_dispatched::<DirectoryUserAddedToGroup>();
+    events.assert_dispatched::<DirectoryUserRemovedFromGroup>();
+    events.assert_dispatched::<SessionCreated>();
+    events.assert_dispatched::<SessionRevoked>();
+    events.assert_dispatched_where::<WebhookReceived>(|received| {
+        received.event.event == "dsync.deleted"
+    });
 }

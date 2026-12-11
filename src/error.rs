@@ -11,9 +11,7 @@ use laravel::errors::Status;
 #[non_exhaustive]
 pub enum Error {
     /// A setting WorkOS needs is missing: the variable to set.
-    #[error(
-        "WorkOS isn't configured: set {0} in the environment. The API key and client ID are on the WorkOS dashboard's API Keys page."
-    )]
+    #[error("WorkOS isn't configured: set {0} in the environment. {hint}", hint = where_to_find(.0))]
     #[status(500)]
     NotConfigured(&'static str),
 
@@ -39,12 +37,20 @@ pub enum Error {
     #[status(502)]
     WorkOS(String),
 
-    /// A webhook whose `WorkOS-Signature` doesn't match its body and the secret, or is too old.
+    /// A webhook whose `WorkOS-Signature` doesn't match its body and the secret.
     #[error(
         "The webhook's WorkOS-Signature doesn't verify ({0}): check that WORKOS_WEBHOOK_SECRET is this endpoint's secret on the WorkOS dashboard's Webhooks page."
     )]
     #[status(400)]
     InvalidSignature(String),
+
+    /// A webhook signed further from this server's time than `WORKOS_WEBHOOK_TOLERANCE` allows:
+    /// how many seconds.
+    #[error(
+        "The webhook was signed {0} seconds away from this server's clock, more than WORKOS_WEBHOOK_TOLERANCE allows: check that the server's clock is right and that WORKOS_WEBHOOK_TOLERANCE isn't too short. A delivery someone kept and sent again later is refused on purpose."
+    )]
+    #[status(400)]
+    StaleSignature(u64),
 
     /// A webhook body that isn't a WorkOS event.
     #[error("The webhook isn't a WorkOS event: {0}")]
@@ -59,19 +65,43 @@ pub enum Error {
     #[status(403)]
     NotAdmin,
 
+    /// A page that takes a [`WorkOSSession`](crate::WorkOSSession) was opened by a user signed in
+    /// another way, as with a password or `acting_as`: sending them to `/login`, which sends a
+    /// signed-in user back, would loop.
+    #[error(
+        "This page needs a WorkOS sign-in, and you're signed in another way: sign out, then sign in through WorkOS."
+    )]
+    #[status(403)]
+    NoWorkOSSession,
+
     /// Someone signed in with an email that an account here already has, which their WorkOS user
     /// can't take: WorkOS hasn't verified the address, the account hasn't either, or the account
-    /// is linked to another WorkOS user.
+    /// is linked to another WorkOS user. A `403`, as the other refused sign-ins are, so the
+    /// application's error page shows the message.
     #[error(
         "An account with {0} already exists, and this sign-in can't be linked to it: verify the email address on that account first, and with WorkOS, or sign in to it as you did before."
     )]
-    #[status(409)]
+    #[status(403)]
     AccountExists(String),
 
     /// A user model the package can't create users of: what to change.
     #[error("{0}")]
     #[status(500)]
     UserModel(String),
+}
+
+/// Where the setting `variable` comes from, for [`Error::NotConfigured`].
+fn where_to_find(variable: &str) -> &'static str {
+    match variable {
+        "WORKOS_WEBHOOK_SECRET" => {
+            "It's the endpoint's secret, on the WorkOS dashboard's Webhooks page. An application that never receives webhooks can turn the route off with `WorkOSServiceProvider::without_webhooks()`."
+        }
+        "WORKOS_API_KEY" | "WORKOS_CLIENT_ID" => "It's on the WorkOS dashboard's API Keys page.",
+        "APP_KEY (or WORKOS_COOKIE_PASSWORD)" => {
+            "Sessions are sealed with WORKOS_COOKIE_PASSWORD, 64 hexadecimal characters from `openssl rand -hex 32`, or with a key derived from APP_KEY."
+        }
+        _ => "",
+    }
 }
 
 impl Error {

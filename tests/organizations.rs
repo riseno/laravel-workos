@@ -334,7 +334,7 @@ async fn an_application_can_choose_who_owns_an_organization() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_owner_chosen_without_a_user_fails_with_what_to_return() {
     let cluster = cluster_with(1, |_| {
-        provider().choose_owner_using(|_, _| async { Ok(Some(404)) })
+        provider().choose_owner_using(|_, _| async { Ok(Some(404_i64)) })
     })
     .await;
     let workos = cluster.fake(0).await;
@@ -475,4 +475,187 @@ async fn directory_groups_give_roles_by_the_providers_mapping() {
         .await
         .assert_ok();
     assert_eq!(role_of(&cluster, &eric, &foo).await, None);
+}
+
+/// Foo Corp, whose directory the fixtures describe, with `foo-corp.com` verified.
+fn foo_corp() -> String {
+    fixture("dsync.user.created")["data"]["organization_id"]
+        .as_str()
+        .expect("the fixture names its organization")
+        .to_owned()
+}
+
+/// Foo Corp's directory user `id`, active, as of `updated_at`.
+fn directory_person(id: &str, email: &str, updated_at: &str) -> Value {
+    with(
+        fixture("dsync.user.created")["data"].clone(),
+        json!({ "id": id, "email": email, "updated_at": updated_at }),
+    )
+}
+
+/// `person` added to, or removed from, Foo Corp's directory group `name`.
+fn in_group(person: Value, name: &str) -> Value {
+    let added = fixture("dsync.group.user_added")["data"].clone();
+    let group = with(
+        added["group"].clone(),
+        json!({ "id": format!("directory_group_{name}"), "name": name }),
+    );
+    with(added, json!({ "user": person, "group": group }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_group_mappings_the_directory_decides_the_roles_of_the_people_it_provisions() {
+    let cluster = cluster(1).await;
+    let foo = foo_corp();
+    let workos = cluster
+        .fake(0)
+        .await
+        .organization(&foo, "Foo Corp")
+        .verified_domain(&foo, "foo-corp.com");
+    let send = async |event: &str, data: Value| {
+        workos
+            .webhook(event, data)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    };
+    let sign_in = async |id: &str, email: &str, role: &str| {
+        workos
+            .sign_in(
+                cluster.app(),
+                FakeUser::new(id).email(email).organization(&foo, role),
+            )
+            .await
+            .assert_redirect_to("/");
+    };
+    sign_in("user_dana", "dana@foo-corp.com", "admin").await;
+
+    // Eve signs in first, as a WorkOS admin; then the directory provisions her, in no mapped
+    // group, so she's a member, and her sign-ins don't change that.
+    sign_in("user_eve", "eve@foo-corp.com", "admin").await;
+    let (acme, eve) = (
+        organization(&cluster, &foo).await,
+        user(&cluster, "user_eve").await,
+    );
+    assert_eq!(role_of(&cluster, &eve, &acme).await, Some(Role::Admin));
+    let eve_in_directory = directory_person(
+        "directory_user_eve",
+        "eve@foo-corp.com",
+        "2030-01-01T00:00:00.000Z",
+    );
+    send("dsync.user.updated", eve_in_directory.clone()).await;
+    assert_eq!(role_of(&cluster, &eve, &acme).await, Some(Role::Member));
+    sign_in("user_eve", "eve@foo-corp.com", "admin").await;
+    assert_eq!(role_of(&cluster, &eve, &acme).await, Some(Role::Member));
+    let promoted = with(
+        membership("user_eve", "admin", "active", "2030-01-01T00:01:00.000Z"),
+        json!({ "organization_id": foo }),
+    );
+    send("organization_membership.updated", promoted).await;
+    assert_eq!(role_of(&cluster, &eve, &acme).await, Some(Role::Member));
+    // Her groups do: in Admins, which maps to admin, she's an admin.
+    send(
+        "dsync.group.user_added",
+        in_group(eve_in_directory, "Admins"),
+    )
+    .await;
+    assert_eq!(role_of(&cluster, &eve, &acme).await, Some(Role::Admin));
+
+    // Ann is provisioned first, into Admins; her sign-in as a WorkOS member keeps her an admin.
+    let ann = directory_person(
+        "directory_user_ann",
+        "ann@foo-corp.com",
+        "2030-01-01T00:00:00.000Z",
+    );
+    send("dsync.user.created", ann.clone()).await;
+    send("dsync.group.user_added", in_group(ann, "Admins")).await;
+    sign_in("user_ann", "ann@foo-corp.com", "member").await;
+    let ann = user(&cluster, "user_ann").await;
+    assert_eq!(role_of(&cluster, &ann, &acme).await, Some(Role::Admin));
+
+    // Fox is in no directory: his WorkOS role decides.
+    sign_in("user_fox", "fox@foo-corp.com", "admin").await;
+    let fox = user(&cluster, "user_fox").await;
+    assert_eq!(role_of(&cluster, &fox, &acme).await, Some(Role::Admin));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_group_mappings_directory_sync_never_changes_a_role_after_the_join() {
+    let cluster = cluster_with(1, |_| laravel_workos::WorkOSServiceProvider::<User>::new()).await;
+    let foo = foo_corp();
+    let workos = cluster
+        .fake(0)
+        .await
+        .organization(&foo, "Foo Corp")
+        .verified_domain(&foo, "foo-corp.com");
+    let send = async |event: &str, data: Value| {
+        workos
+            .webhook(event, data)
+            .send(cluster.app())
+            .await
+            .assert_ok();
+    };
+    let sign_in = async |id: &str, email: &str, role: &str| {
+        workos
+            .sign_in(
+                cluster.app(),
+                FakeUser::new(id).email(email).organization(&foo, role),
+            )
+            .await
+            .assert_redirect_to("/");
+    };
+    sign_in("user_dana", "dana@foo-corp.com", "admin").await;
+
+    // Eve is a WorkOS admin; her directory's updates leave her one, whatever her groups.
+    sign_in("user_eve", "eve@foo-corp.com", "admin").await;
+    let (acme, eve) = (
+        organization(&cluster, &foo).await,
+        user(&cluster, "user_eve").await,
+    );
+    let eve_in_directory = directory_person(
+        "directory_user_eve",
+        "eve@foo-corp.com",
+        "2030-01-01T00:00:00.000Z",
+    );
+    send("dsync.user.updated", eve_in_directory.clone()).await;
+    assert_eq!(role_of(&cluster, &eve, &acme).await, Some(Role::Admin));
+    send(
+        "dsync.group.user_added",
+        in_group(eve_in_directory, "Engineering"),
+    )
+    .await;
+    assert_eq!(role_of(&cluster, &eve, &acme).await, Some(Role::Admin));
+
+    // Ann joins through her directory as a member; WorkOS makes her an admin, and the directory's
+    // next update keeps that.
+    send(
+        "dsync.user.created",
+        directory_person(
+            "directory_user_ann",
+            "ann@foo-corp.com",
+            "2030-01-01T00:00:00.000Z",
+        ),
+    )
+    .await;
+    let ann = cluster
+        .run(async || {
+            User::first_where(User::email.eq("ann@foo-corp.com"))
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+    assert_eq!(role_of(&cluster, &ann, &acme).await, Some(Role::Member));
+    sign_in("user_ann", "ann@foo-corp.com", "admin").await;
+    assert_eq!(role_of(&cluster, &ann, &acme).await, Some(Role::Admin));
+    send(
+        "dsync.user.updated",
+        directory_person(
+            "directory_user_ann",
+            "ann@foo-corp.com",
+            "2030-01-01T00:01:00.000Z",
+        ),
+    )
+    .await;
+    assert_eq!(role_of(&cluster, &ann, &acme).await, Some(Role::Admin));
 }

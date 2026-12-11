@@ -7,6 +7,7 @@ use laravel::time::Timestamp;
 use laravel_organization::{Member, Organization, OrganizationConfig, Role};
 
 use crate::WorkOS;
+use crate::models::directory;
 use crate::service_provider::{Provisioning, Users};
 
 const ORGANIZATIONS: &str = "workos_organizations";
@@ -114,7 +115,7 @@ pub(crate) async fn sync_membership(
         return Ok(());
     };
     if active {
-        join_as(organization_id, user_id, Some(role)).await
+        join_as(organization_id, user_id, role).await
     } else {
         leave(organization_id, user_id).await
     }
@@ -145,21 +146,37 @@ pub(crate) async fn signed_in(
         .await?;
     for (organization_id, role) in waiting {
         if session.is_none_or(|(current, _)| current != organization_id) {
-            join_as(&organization_id, user_id, Some(&role)).await?;
+            join_as(&organization_id, user_id, &role).await?;
         }
     }
     Ok(())
 }
 
-/// Makes the local user a member of the WorkOS organization's local one, with the role named
-/// `role` (`member` when `None`), creating the organization if it's new, owned by the user
-/// `choose_owner_using` chooses, else by them.
+/// Makes the local user a member of the WorkOS organization's local one with the role WorkOS
+/// gives them, named `role`, unless a directory of the organization decides their role there
+/// ([`directory::role_of`]): one source per member, so a sign-in and a directory event don't take
+/// turns changing it.
 pub(crate) async fn join_as(
     organization_id: &str,
     user_id: i64,
-    role: Option<&str>,
+    role: &str,
 ) -> laravel::Result<()> {
-    let role = role_named(role.unwrap_or("member"));
+    let role = directory::role_of(organization_id, user_id)
+        .await?
+        .unwrap_or_else(|| role.to_owned());
+    join(organization_id, user_id, &role, true).await
+}
+
+/// Makes the local user a member of the WorkOS organization's local one, with the role named
+/// `role`, creating the organization if it's new, owned by the user `choose_owner_using` chooses,
+/// else by them. With `change` false, someone who is a member already keeps their role.
+pub(crate) async fn join(
+    organization_id: &str,
+    user_id: i64,
+    role: &str,
+    change: bool,
+) -> laravel::Result<()> {
+    let role = role_named(role);
     let organization = ensure(organization_id, user_id, role).await?;
     let users = laravel::resolve::<Users>().await?;
     (users.set_member)(
@@ -167,6 +184,7 @@ pub(crate) async fn join_as(
         organization,
         user_id,
         Some(role),
+        change,
     )
     .await
 }
@@ -177,7 +195,14 @@ pub(crate) async fn leave(organization_id: &str, user_id: i64) -> laravel::Resul
         return Ok(());
     };
     let users = laravel::resolve::<Users>().await?;
-    (users.set_member)(organization_id.to_owned(), organization, user_id, None).await
+    (users.set_member)(
+        organization_id.to_owned(),
+        organization,
+        user_id,
+        None,
+        true,
+    )
+    .await
 }
 
 /// The user the provider's `choose_owner_using` chooses to own the WorkOS organization

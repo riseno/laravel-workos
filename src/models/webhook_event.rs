@@ -42,7 +42,9 @@ pub(crate) async fn store(id: &str, event: &str, payload: &str) -> laravel::Resu
 
 /// Marks the event `id` processed and returns its payload, or `None` when it's processed already.
 /// Inside the transaction that processes it, the update's row lock makes any other worker wait
-/// until this one commits, or rolls back and leaves the event to it.
+/// until this one commits, or rolls back and leaves the event to it. The payload is read with
+/// the lock too, so MySQL doesn't take the transaction's snapshot yet: the processing's first
+/// plain read takes it, once it holds the rows it changes (see `accounts_with`).
 pub(crate) async fn claim(id: &str) -> laravel::Result<Option<String>> {
     let claimed = db::table(TABLE)
         .filter(col("id").eq(id) & col("processed_at").is_null())
@@ -53,6 +55,7 @@ pub(crate) async fn claim(id: &str) -> laravel::Result<Option<String>> {
     }
     db::table(TABLE)
         .filter(col("id").eq(id))
+        .lock_for_update()
         .value("payload")
         .await
 }

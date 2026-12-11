@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{User, cluster, query_of};
+use common::{User, cluster, cluster_with_env, provider, query_of};
 use laravel::db::{self, col};
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -248,14 +248,14 @@ async fn an_existing_account_is_linked_by_a_verified_email_and_never_taken_over(
             FakeUser::new("user_mallory").unverified_email("taylor@example.com"),
         )
         .await;
-    unverified.assert_status(409).assert_guest();
+    unverified.assert_forbidden().assert_guest();
     let other = workos
         .sign_in(
             cluster.app(),
             FakeUser::new("user_eve").email("linked@example.com"),
         )
         .await;
-    other.assert_status(409).assert_guest();
+    other.assert_forbidden().assert_guest();
     let linked = cluster
         .run(async || User::query().find(linked.id).await.unwrap().unwrap())
         .await;
@@ -304,4 +304,47 @@ async fn signing_out_revokes_the_workos_session_and_ends_authkits() {
         .with_cookies_from(&signed_in)
         .await
         .assert_redirect_to("/login");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_callback_is_wherever_workos_redirect_url_says() {
+    let cluster = cluster_with_env(
+        1,
+        |_| provider(),
+        &[("WORKOS_REDIRECT_URL", "/auth/callback")],
+    )
+    .await;
+    let workos = cluster.fake(0).await;
+
+    let login = cluster.app().get("/login").await;
+    assert_eq!(
+        query_of(login.header("location").unwrap())["redirect_uri"],
+        "http://localhost/auth/callback"
+    );
+    workos
+        .sign_in(cluster.app(), FakeUser::new("user_01"))
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated();
+    cluster.app().get("/authenticate").await.assert_not_found();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_signs_in_from_their_own_browser_and_lands_on_the_page_they_wanted() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+
+    let guest = cluster.app().get("/dashboard").await;
+    guest.assert_redirect_to("/login");
+    let signed_in = workos
+        .sign_in(cluster.app(), FakeUser::new("user_01"))
+        .with_cookies_from(&guest)
+        .await;
+    signed_in.assert_redirect_to("/dashboard");
+    cluster
+        .app()
+        .get("/dashboard")
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_ok();
 }

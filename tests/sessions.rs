@@ -8,7 +8,7 @@ use laravel::db::{self, col, values};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use laravel_workos::FakeUser;
+use laravel_workos::{FakeMembership, FakeUser};
 use serde_json::json;
 
 async fn tokens(cluster: &common::Cluster, id: &str) -> Option<String> {
@@ -238,7 +238,7 @@ async fn tokens_another_environment_signed_or_that_were_tampered_with_sign_the_b
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn workos_session_is_for_workos_sign_ins_only() {
+async fn a_user_signed_in_another_way_is_told_to_sign_in_through_workos_without_a_loop() {
     let cluster = cluster(1).await;
     let _workos = cluster.fake(0).await;
     let user = cluster
@@ -252,7 +252,7 @@ async fn workos_session_is_for_workos_sign_ins_only() {
         })
         .await;
 
-    // A guest, and a user signed in another way, get what `Authenticated` gives a guest.
+    // A guest gets what `Authenticated` gives a guest.
     cluster
         .app()
         .get("/me")
@@ -260,11 +260,86 @@ async fn workos_session_is_for_workos_sign_ins_only() {
         .await
         .assert_unauthorized();
     cluster.app().get("/me").await.assert_redirect_to("/login");
+
+    // A user signed in another way, as by password, gets a page that says what to do, since the
+    // login page sends a signed-in user back.
+    cluster
+        .app()
+        .get("/me")
+        .acting_as(&user)
+        .await
+        .assert_forbidden()
+        .assert_see("sign out, then sign in through WorkOS");
     cluster
         .app()
         .get("/me")
         .acting_as(&user)
         .header("accept", "application/json")
         .await
-        .assert_unauthorized();
+        .assert_forbidden();
+
+    // On `/login` or `/register`, a signed-in user goes to the page they wanted, else home,
+    // told they're signed in.
+    for page in ["/login", "/register"] {
+        cluster
+            .app()
+            .get(page)
+            .acting_as(&user)
+            .await
+            .assert_redirect_to("/")
+            .assert_session_has("status", "You're signed in already.");
+    }
+    cluster
+        .app()
+        .get("/login")
+        .acting_as(&user)
+        .with_session(serde_json::json!({ "url.intended": "http://localhost/settings" }))
+        .await
+        .assert_redirect_to("/settings")
+        .assert_session_has("status", "You're signed in already.");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_membership_changed_at_workos_counts_from_the_sessions_next_refresh() {
+    let cluster = cluster(1).await;
+    let workos = cluster.fake(0).await;
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_dana").organization("org_01", "admin"),
+        )
+        .await;
+    let bob = workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_bob").organization("org_01", "member"),
+        )
+        .await;
+    let portal = async || cluster.app().get("/portal").with_cookies_from(&bob).await;
+    portal().await.assert_forbidden();
+
+    // WorkOS makes Bob an admin: his access token says member until it's refreshed.
+    workos
+        .webhook(
+            "organization_membership.updated",
+            FakeMembership::new("user_bob", "org_01").role("admin"),
+        )
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    portal().await.assert_forbidden();
+    cluster.app().travel(10.minutes());
+    portal().await.assert_ok();
+
+    // WorkOS takes him out of the organization: the next refresh is refused, and he's signed out.
+    workos
+        .webhook(
+            "organization_membership.deleted",
+            FakeMembership::new("user_bob", "org_01").inactive(),
+        )
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    cluster.app().travel(10.minutes());
+    portal().await.assert_redirect_to("/login");
 }

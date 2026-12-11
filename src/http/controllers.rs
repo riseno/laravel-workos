@@ -15,7 +15,7 @@ use super::session::verify;
 use super::sign_in::{PENDING_KEY, Pending, SignIn, away};
 use crate::models::directory::timestamp;
 use crate::models::session::{self, SESSION_KEY};
-use crate::models::user::{key_of, newest};
+use crate::models::user::{key_of, newest, sync};
 use crate::{Error, HasWorkOSId, Profile, WorkOS};
 
 /// `GET /login`: sends the browser to AuthKit, which the package marks as the application's login
@@ -56,13 +56,13 @@ pub async fn register(sign_in: SignIn) -> laravel::Result<Redirect> {
 
 /// `GET /authenticate`: where AuthKit sends the user back. It checks the state against the
 /// session's sign-in, exchanges the code with its PKCE verifier, checks the access token against
-/// WorkOS's JWKS, finds or creates the local user ([`HasWorkOSId::sync_from_workos`]) and their
+/// WorkOS's JWKS, finds the local user or makes one ([`HasWorkOSId`]) and their
 /// organization membership, logs them in, keeps the WorkOS session, and redirects to the page they
 /// wanted, else `/`.
 ///
 /// ```no_run
 /// # use laravel::model::model;
-/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
 /// # impl laravel_workos::HasWorkOSId for User {}
 /// # #[cfg(feature = "organizations")] impl laravel_organization::HasOrganizations for User {}
 /// // The provider routes it; WORKOS_REDIRECT_URL, and the dashboard's Redirects, name its URL.
@@ -139,7 +139,7 @@ pub async fn authenticate<U: HasWorkOSId>(
         if let Some(id) = &profile.id {
             newest(id, updated_at).await?;
         }
-        let user = U::sync_from_workos(&profile).await?;
+        let user = sync::<U>(profile.clone()).await?;
         #[cfg(feature = "organizations")]
         if let Some(workos_user) = &profile.id {
             let role = if verified.role.is_empty() {

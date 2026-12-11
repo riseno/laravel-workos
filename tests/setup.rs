@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{cluster, configure, provider};
+use common::{cluster, cluster_with, cluster_with_env, configure, provider};
 use laravel::db::{self, values};
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -30,6 +30,25 @@ async fn settings_that_cant_work_stop_the_application_from_booting() {
     let error = boot_error(&[("APP_ENV", "production")], provider()).await;
     assert!(error.contains("set WORKOS_API_KEY"), "{error}");
 
+    // AuthKit would send users back to a path no route answers.
+    let error = boot_error(&[("WORKOS_REDIRECT_URL", "authenticate")], provider()).await;
+    assert!(error.contains("WORKOS_REDIRECT_URL"), "{error}");
+
+    // Production would answer every delivery with a 500, which WorkOS retries for days.
+    let production = [
+        ("APP_ENV", "production"),
+        ("WORKOS_API_KEY", "workos-api-key"),
+        ("WORKOS_CLIENT_ID", "client_production"),
+        ("WORKOS_WEBHOOK_SECRET", ""),
+    ];
+    let error = boot_error(&production, provider()).await;
+    assert!(
+        error.contains("WORKOS_WEBHOOK_SECRET")
+            && error.contains("Webhooks page")
+            && error.contains("without_webhooks()"),
+        "{error}"
+    );
+
     #[cfg(feature = "organizations")]
     {
         let error = boot_error(&[], provider().group_role("Finance", "billing")).await;
@@ -50,6 +69,45 @@ async fn without_its_keys_a_sign_in_says_which_to_set() {
         .await
         .assert_server_error()
         .assert_error_where::<Error>(|error| error.to_string().contains("set WORKOS_API_KEY"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_webhook_secret_a_delivery_says_where_to_find_one() {
+    let cluster = cluster_with_env(1, |_| provider(), &[("WORKOS_WEBHOOK_SECRET", "")]).await;
+    cluster
+        .app()
+        .post("/workos/webhook")
+        .header("workos-signature", "t=1, v1=abc")
+        .body("{}")
+        .await
+        .assert_server_error()
+        .assert_error_where::<Error>(|error| {
+            let message = error.to_string();
+            message.contains("Webhooks page") && !message.contains("API Keys page")
+        });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_application_without_webhooks_has_no_route_for_them_and_boots_without_their_secret() {
+    configure("sqlite::memory:", 0, provider().without_webhooks())
+        .with_envs([
+            ("APP_ENV", "production"),
+            ("WORKOS_API_KEY", "workos-api-key"),
+            ("WORKOS_CLIENT_ID", "client_production"),
+            ("WORKOS_WEBHOOK_SECRET", ""),
+        ])
+        .create()
+        .boot()
+        .await
+        .expect("production boots without a webhook secret");
+
+    let cluster = cluster_with(1, |_| provider().without_webhooks()).await;
+    let workos = cluster.fake(0).await;
+    workos
+        .webhook("user.created", FakeUser::new("user_01"))
+        .send(cluster.app())
+        .await
+        .assert_not_found();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -222,7 +280,7 @@ async fn a_user_model_workos_users_cant_fill_says_what_to_change() {
     };
     let error = cluster
         .run(async || {
-            StrictUser::sync_from_workos(&profile)
+            StrictUser::create_from_workos(&profile)
                 .await
                 .unwrap_err()
                 .to_string()

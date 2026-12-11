@@ -7,6 +7,7 @@ mod sign_in;
 mod webhook;
 
 pub use self::controllers::{authenticate, login, logout, register};
+pub(crate) use self::middleware::RedirectIfSignedIn;
 pub use self::middleware::ValidateSessionWithWorkOS;
 pub use self::session::WorkOSSession;
 pub use self::sign_in::SignIn;

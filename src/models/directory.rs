@@ -151,7 +151,7 @@ async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result
         })
         .await?;
     #[cfg(feature = "organizations")]
-    assign_role(person.id, person.organization_id, user_id).await?;
+    assign_role(person.organization_id, user_id).await?;
     Ok(Some(user_id))
 }
 
@@ -265,7 +265,7 @@ pub(crate) async fn sync_member(
     if let Some(user_id) = user_id
         && active(&user.id).await?
     {
-        assign_role(&user.id, &user.organization_id, user_id).await?;
+        assign_role(&user.organization_id, user_id).await?;
     }
     Ok(user_id)
 }
@@ -323,34 +323,64 @@ pub(crate) async fn user_of(directory_user_id: &str) -> laravel::Result<Option<i
         .flatten())
 }
 
-/// Makes the person a member of the directory's organization with the role of the first mapping
-/// that names one of their groups, else `member`.
+/// The role a directory of the WorkOS organization gives the local user `user_id` there, with
+/// `group_role` mappings: the first mapping that names one of their groups, whatever its case,
+/// else `member`, as laravel-scim's mappings do. `None` without mappings, or when no directory of
+/// the organization provisions them, and the role is WorkOS's. The directory's rows are read with
+/// a lock, so a sign-in waits for a directory event about the person that another server is
+/// processing, and then sees what it did.
 #[cfg(feature = "organizations")]
-async fn assign_role(
-    directory_user_id: &str,
+pub(crate) async fn role_of(
     organization_id: &str,
     user_id: i64,
-) -> laravel::Result<()> {
+) -> laravel::Result<Option<String>> {
+    let provisioning = laravel::resolve::<Provisioning>().await?;
+    if provisioning.group_roles.is_empty() {
+        return Ok(None);
+    }
+    let people: Vec<String> = db::table(USERS)
+        .filter(
+            col("organization_id").eq(organization_id)
+                & col("user_id").eq(user_id)
+                & col("state").eq("active"),
+        )
+        .lock_for_update()
+        .pluck("id")
+        .await?;
+    if people.is_empty() {
+        return Ok(None);
+    }
     let groups: Vec<String> = db::table(GROUPS)
-        .filter(col("directory_user_id").eq(directory_user_id) & col("member").eq(true))
+        .filter(col("directory_user_id").is_in(people) & col("member").eq(true))
         .pluck("group_name")
         .await?;
-    let provisioning = laravel::resolve::<Provisioning>().await?;
     let role = provisioning
         .group_roles
         .iter()
-        .find(|(group, _)| groups.contains(group))
-        .map(|(_, role)| role.as_str());
-    crate::models::organization::join_as(organization_id, user_id, role).await
+        .find(|(group, _)| groups.iter().any(|name| name.eq_ignore_ascii_case(group)))
+        .map_or("member", |(_, role)| role.as_str());
+    Ok(Some(role.to_owned()))
+}
+
+/// Makes the person a member of the directory's organization: with `group_role` mappings, with
+/// the role their groups give; without, as a `member` whose role, once they're one, the directory
+/// never changes.
+#[cfg(feature = "organizations")]
+async fn assign_role(organization_id: &str, user_id: i64) -> laravel::Result<()> {
+    use crate::models::organization::join;
+
+    match role_of(organization_id, user_id).await? {
+        Some(role) => join(organization_id, user_id, &role, true).await,
+        None => join(organization_id, user_id, "member", false).await,
+    }
 }
 
 /// Applies the roles of a group's active members again, after the group changed.
 async fn reassign_roles(group_id: &str) -> laravel::Result<()> {
     #[cfg(feature = "organizations")]
     {
-        let people: Vec<(String, String, Option<i64>)> = db::table(USERS)
+        let people: Vec<(String, Option<i64>)> = db::table(USERS)
             .select([
-                format!("{USERS}.id"),
                 format!("{USERS}.organization_id"),
                 format!("{USERS}.user_id"),
             ])
@@ -364,9 +394,9 @@ async fn reassign_roles(group_id: &str) -> laravel::Result<()> {
             )
             .get()
             .await?;
-        for (id, organization_id, user_id) in people {
+        for (organization_id, user_id) in people {
             if let Some(user_id) = user_id {
-                assign_role(&id, &organization_id, user_id).await?;
+                assign_role(&organization_id, user_id).await?;
             }
         }
     }

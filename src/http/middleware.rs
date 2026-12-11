@@ -1,4 +1,5 @@
-use laravel::http::{Middleware, Next, Request, Response};
+use laravel::auth::RedirectIfAuthenticated;
+use laravel::http::{Middleware, Next, Redirect, Request, Response};
 
 use super::session::{Checked, check};
 use crate::WorkOS;
@@ -48,5 +49,26 @@ impl Middleware for ValidateSessionWithWorkOS {
             Checked::Ended => session.invalidate()?,
         }
         Ok(next.run(request).await)
+    }
+}
+
+/// Sends a signed-in user who opens `/login` or `/register` to the page they wanted, else home, as
+/// `RedirectIfAuthenticated` does, with a `status` message that says they're signed in already.
+pub(crate) struct RedirectIfSignedIn;
+
+/// The message a signed-in user on `/login` gets.
+const SIGNED_IN: &str = "You're signed in already.";
+
+impl Middleware for RedirectIfSignedIn {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if !request.authenticated().await? {
+            return Ok(next.run(request).await);
+        }
+        let session = request.session()?.clone();
+        if let Some(url) = session.pull::<String>("url.intended") {
+            return Ok(Response::new(Redirect::to(url).with("status", SIGNED_IN)));
+        }
+        session.flash("status", SIGNED_IN);
+        RedirectIfAuthenticated.handle(request, next).await
     }
 }

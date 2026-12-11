@@ -1,4 +1,5 @@
-#![doc = include_str!("../README.md")]
+// README.md is this without the lines rustdoc hides, which `tests/readme.rs` checks.
+#![doc = include_str!("../docs/crate.md")]
 
 mod config;
 mod console;
@@ -25,11 +26,15 @@ pub use crate::http::{
 pub use crate::jobs::ProcessWebhook;
 #[cfg(feature = "organizations")]
 pub use crate::models::WorkOSOrganization;
+// Nameable, so a missing `HasOrganizations` reads as what it is, not as a sealed trait.
+#[doc(hidden)]
+pub use crate::models::OrganizationsFeature;
 pub use crate::models::{HasWorkOSId, Profile, UserKey};
 pub use crate::service_provider::WorkOSServiceProvider;
 pub use crate::services::{
-    AdminPortal, FakeRequest, FakeUser, FakeWebhook, PortalLink, WorkOS, WorkOSFake, admin_portal,
-    fake,
+    AdminPortal, FakeDirectory, FakeDirectoryUser, FakeGroup, FakeMembership, FakeOrganization,
+    FakeRequest, FakeSession, FakeSignIn, FakeUser, FakeWebhook, PortalLink, WorkOS, WorkOSFake,
+    admin_portal, fake,
 };
 /// WorkOS's Rust SDK, the `workos` crate, which this package is built on: its types appear in the
 /// events and in [`WorkOSSession`], and [`WorkOS::client`] hands out its client.

@@ -2,6 +2,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
+use laravel::http::Request;
 use workos::user_management::AuthenticateWithRefreshTokenParams;
 use workos::{SessionData, SessionState};
 
@@ -16,15 +17,17 @@ use crate::{Error, WorkOS};
 /// use laravel::auth::Authenticated;
 /// use laravel_workos::WorkOSSession;
 /// # use laravel::model::model;
-/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub name: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub name: String, #[serde(skip)] pub password: Option<laravel::hash::PasswordHash>, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
 ///
 /// pub async fn dashboard(user: Authenticated<User>, workos: WorkOSSession) -> String {
 ///     format!("{} in {:?} as {:?}", user.name, workos.organization_id, workos.role)
 /// }
 /// ```
 ///
-/// A guest, or a user signed in some other way, gets what `Authenticated` gives them: the login
-/// page, or a `401` for JSON.
+/// A guest gets what `Authenticated` gives them: the login page, or a `401` for JSON. A user
+/// signed in another way, as with a password or `acting_as`, gets [`Error::NoWorkOSSession`], a
+/// `403` that says to sign out and sign in through WorkOS, since the login page would send them
+/// back.
 #[derive(Debug, Clone)]
 pub struct WorkOSSession {
     /// WorkOS's id for the session, `session_...`.
@@ -96,11 +99,17 @@ impl<S: Send + Sync> FromRequestParts<S> for WorkOSSession {
     type Rejection = laravel::Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> laravel::Result<Self> {
-        parts
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .ok_or_else(laravel_http::auth::unauthenticated)
+        if let Some(session) = parts.extensions.get::<Self>() {
+            return Ok(session.clone());
+        }
+        let request = Request::from_http(laravel::axum::http::Request::from_parts(
+            parts.clone(),
+            laravel::axum::body::Body::empty(),
+        ));
+        if request.authenticated().await? {
+            return Err(Error::NoWorkOSSession.into());
+        }
+        Err(laravel_http::auth::unauthenticated())
     }
 }
 

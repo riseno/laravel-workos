@@ -2,12 +2,59 @@
 
 mod common;
 
-use common::{User, cluster, cluster_with, configure, fixture, provider, with};
+use common::{User, cluster, cluster_with, configure, fixture, provider, provider_of, with};
+use laravel::auth::{Authenticatable, RememberToken};
 use laravel::db::{self, col};
-use laravel::model::create;
+use laravel::hash::PasswordHash;
+use laravel::model::{create, model, update};
 use laravel::testing::prelude::*;
-use laravel_workos::FakeUser;
+use laravel::time::Timestamp;
+use laravel_workos::{FakeUser, HasWorkOSId, Profile};
 use serde_json::{Value, json};
+
+/// The tests' users, written by the application itself with `create!` and `update!`, for their
+/// model events, as the README's override does.
+#[model(table = "users")]
+#[derive(Authenticatable)]
+pub struct EventfulUser {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+    pub email_verified_at: Option<Timestamp>,
+    #[serde(skip)]
+    pub password: Option<PasswordHash>,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+    pub workos_id: Option<String>,
+    pub avatar: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl HasWorkOSId for EventfulUser {
+    async fn create_from_workos(profile: &Profile) -> laravel::Result<Self> {
+        create!(EventfulUser {
+            name: profile.name(),
+            email: &profile.email,
+            avatar: profile.avatar.clone(),
+        })
+        .await
+    }
+
+    async fn update_from_workos(self, profile: &Profile) -> laravel::Result<Self> {
+        let mut user = self;
+        update!(user {
+            name: profile.name(),
+            email: &profile.email,
+            avatar: profile.avatar.clone(),
+        })
+        .await?;
+        Ok(user)
+    }
+}
+
+#[cfg(feature = "organizations")]
+impl laravel_organization::HasOrganizations for EventfulUser {}
 
 async fn user_with_email(cluster: &common::Cluster, email: &str) -> Option<User> {
     let email = email.to_owned();
@@ -102,17 +149,77 @@ async fn a_workos_sign_in_doesnt_take_an_account_whose_email_nobody_verified() {
             FakeUser::new("user_dana").email("dana@example.com"),
         )
         .await
-        .assert_status(409)
-        .assert_error_where::<laravel_workos::Error>(|error| {
-            error
-                .to_string()
-                .contains("verify the email address on that account")
-        })
+        .assert_forbidden()
+        // A `403`'s page shows the message, which a `409`'s doesn't.
+        .assert_see("verify the email address on that account")
         .assert_guest();
     let untouched = fresh(&cluster, &mallorys).await;
     assert_eq!(
         (untouched.workos_id, untouched.email_verified_at),
         (None, None)
+    );
+}
+
+// An application that writes its users itself, to dispatch model events, can't be made to link an
+// account by an address nobody verified: the package chooses the account, the application only
+// writes it, and the package keeps the link and the verification right whatever it writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn users_the_application_writes_itself_are_linked_only_as_the_package_decides() {
+    let cluster = cluster_with(1, |_| provider_of::<EventfulUser>()).await;
+    let workos = cluster.fake(0).await;
+    let mallorys = account(&cluster, "dana@example.com", false).await;
+    let taylors = account(&cluster, "taylor@example.com", true).await;
+
+    // Mallory registered Dana's address and never verified it.
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_dana").email("dana@example.com"),
+        )
+        .await
+        .assert_forbidden()
+        .assert_guest();
+    // WorkOS hasn't verified this address, which Taylor's account has.
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_mallory").unverified_email("taylor@example.com"),
+        )
+        .await
+        .assert_forbidden()
+        .assert_guest();
+    assert_eq!(fresh(&cluster, &mallorys).await.workos_id, None);
+    assert_eq!(fresh(&cluster, &taylors).await.workos_id, None);
+
+    // A new user is linked, and their address verified, though the application wrote neither.
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_new").email("new@example.com"),
+        )
+        .await
+        .assert_redirect_to("/");
+    let new = user_with_email(&cluster, "new@example.com").await.unwrap();
+    assert_eq!(new.workos_id.as_deref(), Some("user_new"));
+    assert!(new.email_verified_at.is_some());
+
+    // Their address changes to one WorkOS hasn't verified: it isn't verified here.
+    workos
+        .webhook(
+            "user.updated",
+            FakeUser::new("user_new").unverified_email("new@unverified.example"),
+        )
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    let changed = fresh(&cluster, &new).await;
+    assert_eq!(
+        (
+            changed.email.as_str(),
+            changed.email_verified_at,
+            changed.workos_id.as_deref()
+        ),
+        ("new@unverified.example", None, Some("user_new"))
     );
 }
 
@@ -292,7 +399,7 @@ async fn the_fake_refuses_to_run_in_production() {
             ("APP_ENV", "production"),
             ("WORKOS_API_KEY", "workos-api-key"),
             ("WORKOS_CLIENT_ID", "client_production"),
-            ("WORKOS_WEBHOOK_SECRET", ""),
+            ("WORKOS_WEBHOOK_SECRET", "whsec_production"),
         ])
         .create();
     app.command("migrate:fresh --force")
@@ -311,10 +418,12 @@ async fn the_fake_refuses_to_run_in_production() {
                 .status(),
         ),
     };
-    let _ = std::fs::remove_file(&file);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+    }
     assert_eq!(
         outcome, None,
-        "fake() ran in production, and a webhook signed with its public secret got that answer"
+        "fake() ran in production, and a webhook it signed got that answer"
     );
 }
 

@@ -2,8 +2,16 @@ use std::fmt;
 
 use laravel::config::Section;
 use laravel::time::ExactDuration;
+use url::Url;
 
-/// WorkOS's settings, each from the environment. `with_config` can change them:
+use crate::Error;
+
+/// The callback's path while `WORKOS_REDIRECT_URL` is unset.
+pub(crate) const CALLBACK: &str = "/authenticate";
+
+/// WorkOS's settings, each from the environment. `cookie_password` is `None` while
+/// `WORKOS_COOKIE_PASSWORD` is unset, and sessions are then sealed with a key derived from
+/// `APP_KEY`. `with_config` can change them:
 ///
 /// ```no_run
 /// use laravel_workos::WorkOSConfig;
@@ -22,9 +30,9 @@ pub struct WorkOSConfig {
     #[env("WORKOS_CLIENT_ID")]
     pub client_id: Option<String>,
 
-    /// Where AuthKit sends users back, which the dashboard's Redirects page must list. By
-    /// default, the application's `/authenticate` route, on `APP_URL`.
-    #[env("WORKOS_REDIRECT_URL")]
+    /// Where AuthKit sends users back, which the dashboard's Redirects page must list: a path,
+    /// which is on `APP_URL`, or a URL. The callback route takes its path.
+    #[env("WORKOS_REDIRECT_URL", default = "/authenticate")]
     pub redirect_url: Option<String>,
 
     /// The webhook endpoint's secret, from the dashboard's Webhooks page, which signs each
@@ -32,8 +40,8 @@ pub struct WorkOSConfig {
     #[env("WORKOS_WEBHOOK_SECRET")]
     pub webhook_secret: Option<String>,
 
-    /// The key WorkOS sessions are sealed with, 64 hexadecimal characters. By default, one
-    /// derived from `APP_KEY`.
+    /// The key WorkOS sessions are sealed with, 64 hexadecimal characters. Unset, a key derived
+    /// from `APP_KEY` seals them.
     #[env("WORKOS_COOKIE_PASSWORD")]
     pub cookie_password: Option<String>,
 
@@ -47,6 +55,27 @@ pub struct WorkOSConfig {
 }
 
 impl WorkOSConfig {
+    /// The path of the route AuthKit sends users back to: `WORKOS_REDIRECT_URL`'s, else
+    /// `/authenticate`.
+    pub(crate) fn callback_path(&self) -> Result<String, Error> {
+        let Some(url) = Self::value(&self.redirect_url) else {
+            return Ok(CALLBACK.to_owned());
+        };
+        let parsed = if url.starts_with('/') {
+            Url::parse("http://localhost").and_then(|base| base.join(url))
+        } else {
+            Url::parse(url)
+        };
+        match parsed {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                Ok(parsed.path().to_owned())
+            }
+            _ => Err(Error::InvalidConfig(format!(
+                "WORKOS_REDIRECT_URL is `{url}`, which isn't a path or an http(s) URL: set it to the callback's URL as the WorkOS dashboard's Redirects list it, such as https://your-app.example/authenticate, or leave it unset for /authenticate on APP_URL"
+            ))),
+        }
+    }
+
     /// A setting's value, with an empty variable counting as unset.
     pub(crate) fn value(setting: &Option<String>) -> Option<&str> {
         setting

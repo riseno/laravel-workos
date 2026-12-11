@@ -39,3 +39,28 @@ The first version: WorkOS for Laravel Rust, on WorkOS's own SDK, the `workos` cr
 - `laravel_workos::fake()`: sign users in, send signed webhooks and assert on what the application
   asked WorkOS, with real token verification against the fake's JWKS. It panics in production.
 - `workos:prune`, daily.
+- `HasWorkOSId::create_from_workos` and `update_from_workos` write the local user, so an
+  application can write it with `create!` and `update!` for model events. They replace
+  `sync_from_workos`: the package chooses the account, and sets its `workos_id` and
+  `email_verified_at` itself, so an application's own writes can't link an account it wouldn't.
+- The callback route is at `WORKOS_REDIRECT_URL`'s path, and a redirect URL that isn't a path or
+  an http(s) URL stops the boot.
+- One source for each member's role: with `group_role` mappings, a directory decides the roles of
+  the people it provisions, whatever their sign-ins and membership webhooks say; without, Directory
+  Sync adds members as `member` and never changes a role after. Group names compare without case,
+  as laravel-scim's do.
+- `AccountExists` is a `403`, so the application's error page shows its message. A
+  `WorkOSSession` page answers a user signed in another way with `NoWorkOSSession`, a `403` that
+  says to sign out and sign in through WorkOS, and `/login` and `/register` send a signed-in user
+  to the page they wanted, else home, with a `status` message.
+- Production doesn't boot without `WORKOS_WEBHOOK_SECRET`, unless
+  `WorkOSServiceProvider::without_webhooks()` turns the webhook route off.
+- Errors say what to check: `StaleSignature` for a webhook signed outside the tolerance names the
+  clock, the tolerance and a replay; a missing setting says where to find it; webhook data the
+  SDK can't read names its field.
+- `choose_owner_using` takes the model's key, `u64` or `i64`, or a member's `user_id`.
+- The fake: `sign_in(..).with_cookies_from(&guest)` signs in from a guest's browser; membership
+  webhooks sent through it change what the session's next refresh carries; `.signed_ago(..)` and
+  `.signed_with(..)` make deliveries the route refuses; and `FakeMembership`,
+  `FakeDirectoryUser`, `FakeGroup`, `FakeDirectory`, `FakeOrganization` and `FakeSession` build
+  the data of every event the package handles.

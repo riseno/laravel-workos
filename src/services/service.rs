@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::fake::FakeState;
 use super::transport::Transport;
+use crate::config::CALLBACK;
 use crate::{Error, WorkOSConfig};
 
 /// The application's WorkOS: its settings, and the SDK's client built from them. Inject it for
@@ -142,7 +143,7 @@ impl WorkOS {
 
     /// Where AuthKit sends users back.
     pub(crate) fn redirect_url(&self) -> String {
-        let url = WorkOSConfig::value(&self.config.redirect_url).unwrap_or("/authenticate");
+        let url = WorkOSConfig::value(&self.config.redirect_url).unwrap_or(CALLBACK);
         if url.starts_with('/') {
             laravel::url::to(url)
         } else {

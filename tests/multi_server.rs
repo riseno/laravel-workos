@@ -196,3 +196,80 @@ async fn two_sign_ins_into_one_new_organization_on_two_servers_make_one_owned_as
         );
     }
 }
+
+// A person signs in as a WorkOS admin on one server while their directory provisions them, in no
+// mapped group, on another: whichever commits first, the directory's role is the one that stays.
+#[cfg(feature = "organizations")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_sign_in_and_a_directory_event_about_one_person_on_two_servers_leave_the_directorys_role()
+{
+    use laravel_organization::{HasOrganizations, Organization, Role};
+    use laravel_workos::WorkOSOrganization;
+
+    let cluster = cluster(2).await;
+    let foo = fixture("dsync.user.created")["data"]["organization_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fakes = [
+        cluster.fake(0).await.verified_domain(&foo, "foo-corp.com"),
+        cluster.fake(1).await.verified_domain(&foo, "foo-corp.com"),
+    ];
+    fakes[0]
+        .sign_in(
+            &cluster.apps[0],
+            FakeUser::new("user_owner").organization(&foo, "admin"),
+        )
+        .await
+        .assert_redirect_to("/");
+
+    for round in 0..10_u64 {
+        let email = format!("person{round}@foo-corp.com");
+        let person = FakeUser::new(&format!("user_person{round}")).email(&email);
+        fakes[0]
+            .sign_in(
+                &cluster.apps[0],
+                person.clone().organization(&foo, "member"),
+            )
+            .await
+            .assert_redirect_to("/");
+        let provisioned = fakes[1].webhook(
+            "dsync.user.created",
+            with(
+                fixture("dsync.user.created")["data"].clone(),
+                json!({ "id": format!("directory_user_{round}"), "email": email }),
+            ),
+        );
+        // The sign-in starts a little later each round, so in some rounds it waits for the
+        // directory event's transaction, and in others the event waits for the sign-in's.
+        let (signed_in, delivered) = tokio::join!(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(round * 3)).await;
+                fakes[0]
+                    .sign_in(&cluster.apps[0], person.clone().organization(&foo, "admin"))
+                    .await
+            },
+            provisioned.clone().send(&cluster.apps[1]),
+        );
+        signed_in.assert_redirect_to("/");
+        if !delivered.status().is_success() {
+            provisioned.send(&cluster.apps[1]).await.assert_ok();
+        }
+        let role = cluster
+            .run(async || {
+                let organization = Organization::find_by_workos_id(&foo)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                User::first_where(User::email.eq(&email))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .role_in(&organization)
+                    .await
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(role, Some(Role::Member), "{email}");
+    }
+}
