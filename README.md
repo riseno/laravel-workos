@@ -18,7 +18,7 @@ tests. With the `organizations` feature, WorkOS's organizations, memberships and
 impl HasWorkOSId for User {}                    // the users table's `workos_id` links them
 
 // GET /login goes to AuthKit, which comes back to /authenticate; GET /register, POST /logout.
-// /login?organization=org_01H.. (or ?email=dana@acme.com) goes straight to that SSO.
+// A POST handler of yours goes straight to an organization's SSO.
 pub async fn sso(sign_in: SignIn) -> laravel::Result<Redirect> {
     sign_in.email("dana@acme.com").redirect()   // or .organization(..), .connection(..)
 }
@@ -32,8 +32,8 @@ pub async fn dashboard(workos: WorkOSSession) -> String {
 #[listener]
 pub async fn joined(event: Event<laravel_workos::MembershipCreated>) { /* .. */ }
 
-pub async fn portal() -> laravel::Result<String> {
-    admin_portal("org_01HXYZ").sso().await      // an Admin Portal link, in one line
+pub async fn portal(workos: WorkOSSession) -> laravel::Result<String> {
+    admin_portal(&workos).sso().await           // an Admin Portal link, for its admins only
 }
 // organizations feature: WorkOS organizations are laravel-organization's, roles by name, and
 // .group_role("IT Admins", "admin") maps directory groups to roles.
@@ -149,9 +149,12 @@ the logout redirect, and `https://your-app.example/workos/webhook` as a webhook 
   AuthKit's pages too: its sign-in page links to the reset, and it verifies an email before it
   sends the user back.
 - The local user is found by `workos_id`, else by an email WorkOS verified, which links an
-  account that had a password before; then `name`, `email`, `avatar` and `email_verified_at` are
-  kept up to date. Override `HasWorkOSId::sync_from_workos` to do it your way, with `create!` and
-  `update!` when your listeners need model events.
+  account that had a password before when that account's own `email_verified_at` is set; then
+  `name`, `email`, `avatar` and `email_verified_at` are kept up to date. An account whose address
+  nobody verified isn't linked, since whoever registered it could still sign in to it: the
+  sign-in gets a `409` that says to verify the address first. Override
+  `HasWorkOSId::sync_from_workos` to do it your way, with `create!` and `update!` when your
+  listeners need model events.
 
 ## The signed-in user
 
@@ -198,15 +201,17 @@ pub struct WorkEmail {
     email: String,
 }
 
+// route.post("/sso", sso): a form's POST, which the `web` group's CSRF check guards.
 pub async fn sso(sign_in: SignIn, form: laravel::validation::Valid<WorkEmail>) -> laravel::Result<laravel::http::Redirect> {
     sign_in.email(&form.email).redirect()
 }
 ```
 
-SSO goes through AuthKit, so the same callback signs everyone in. `/login?organization=org_...`,
-`?connection=conn_...`, `?domain=acme.com` or `?email=dana@acme.com` choose the connection, and so
-do `SignIn`'s methods in a handler of yours. An organization that requires SSO for its domain gets
-it from AuthKit's own page too, by the email typed there.
+SSO goes through AuthKit, so the same callback signs everyone in. `SignIn`'s `.organization(..)`,
+`.connection(..)`, `.domain(..)` and `.email(..)` choose the connection, in a `POST` handler of
+yours. `/login` reads nothing from the query string: a link that chose the SSO could send a guest
+to an attacker's identity provider, which signs anyone in as the attacker. An organization that
+requires SSO for its domain gets it from AuthKit's own page too, by the email typed there.
 
 ## Organizations
 
@@ -276,16 +281,18 @@ let provider = laravel_workos::WorkOSServiceProvider::<User>::new()
   `organizations` their membership of the directory's organization, with the role of their first
   mapped group, else `member`. `dsync.group.user_added`, `user_removed`, `updated` and `deleted`
   keep their groups, and so their role, in step.
-- An account that has their email already is linked only when the email is on one of the
-  organization's verified domains, or the organization's directory linked it before. Otherwise one
-  customer's directory could bring another company's user into its organization: the account is
-  left alone, with a warning, and the event's `user_id` is `None`. Verify the domain on the WorkOS
-  dashboard, or have the customer do it with `admin_portal(..).domain_verification()`. An address
-  nobody has is a new account, the directory's. AuthKit sign-ins still link by the email WorkOS
-  verified.
+- A person is provisioned only when their email is on one of the organization's verified
+  domains, or the organization's directory linked their account before, as WorkOS's own directory
+  provisioning treats them. Otherwise one customer's directory could make an account for another
+  company's address, which that person's own sign-up would land in, or bring another company's
+  user into its organization: they're skipped, with a warning, and the event's `user_id` is
+  `None`. Verify the domain on the WorkOS dashboard, or have the customer's admin do it with
+  `admin_portal(&workos).domain_verification()`. An existing account is linked only when its own
+  address is verified, too.
 - A user who is suspended, inactive or deleted, or whose directory is deleted, is deprovisioned:
   they leave the organization, and the local user stays. With `delete_deprovisioned_users()`, a
-  user the directory made is deleted; one who had an account before is kept.
+  user the directory made is deleted, unless they own or belong to another organization, which a
+  directory doesn't control: they're kept, with a warning. One who had an account before is kept.
 - Each change is an upsert keyed by WorkOS's ids that keeps the newest data by its `updated_at`,
   so a repeated, retried or late event changes nothing.
 
@@ -293,17 +300,23 @@ let provider = laravel_workos::WorkOSServiceProvider::<User>::new()
 
 ```rust,no_run
 use laravel::http::Redirect;
+use laravel_workos::WorkOSSession;
 
-pub async fn setup_sso() -> laravel::Result<Redirect> {
-    let url = laravel_workos::admin_portal("org_01HXYZ").sso().return_url("/settings").await?;
+pub async fn setup_sso(workos: WorkOSSession) -> laravel::Result<Redirect> {
+    let url = laravel_workos::admin_portal(&workos).sso().return_url("/settings").await?;
     Ok(Redirect::to(url))
 }
 ```
 
 `.sso()`, `.directory_sync()`, `.domain_verification()`, `.audit_logs()`, `.log_streams()` or
-`.certificate_renewal()`, with `.return_url(..)` and `.success_url(..)`. With `organizations`,
-`admin_portal(&acme)` takes the laravel-organization `Organization`. A link works for five
+`.certificate_renewal()`, with `.return_url(..)` and `.success_url(..)`. A link works for five
 minutes, so make it when the admin clicks.
+
+The portal can point an organization's SSO at any identity provider, so `admin_portal` takes the
+signed-in `WorkOSSession`: the link is for the session's own organization, and only when the
+session's WorkOS role there is `admin`. Anyone else gets `Error::NotAdmin`, a `403`. A link for
+another organization, as for a support tool of yours, comes from the SDK,
+`WorkOS::client()?.admin_portal()`, which checks nothing, so authorize it yourself.
 
 ## Webhooks
 
@@ -324,6 +337,8 @@ pub async fn welcome(event: Event<laravel_workos::UserCreated>) -> laravel::Resu
   own syncing, then the event's Laravel event and `WebhookReceived`, whose listeners run once it
   commits. A failure rolls back, keeps the error in `workos_webhook_events.last_error`, and the
   queue tries again.
+- `user.updated` updates the local user unless the data applied is newer, as WorkOS delivers
+  events in any order.
 - The events: `UserCreated`, `UserUpdated`, `UserDeleted`, `MembershipCreated`,
   `MembershipUpdated`, `MembershipDeleted`, `DirectoryUserCreated`, `DirectoryUserUpdated`,
   `DirectoryUserDeleted`, `DirectoryGroupCreated`, `DirectoryGroupUpdated`, `DirectoryGroupDeleted`,
@@ -355,7 +370,8 @@ pub async fn organization_name(workos: Inject<WorkOS>) -> laravel::Result<String
 
 `WorkOS::client()` is WorkOS's own SDK, the [`workos`](https://docs.rs/workos) crate, re-exported
 as `laravel_workos::workos`, configured from the environment. It sends through Laravel's HTTP
-client, so its requests log as Laravel's do, without keys, and answer to `client::fake()`.
+client, so its requests log as Laravel's do, without keys, and answer to `client::fake()`. It
+checks nothing about who's asking: authorize what you do with it.
 
 ## Testing
 
@@ -380,7 +396,8 @@ async fn members_see_their_organization(app: Application) {
 ```
 
 - `laravel_workos::fake()` makes the application's WorkOS answer from memory until the handle is
-  dropped: sign-ins, refreshes, revocations, organizations (`.organization("org_01", "Acme")`
+  dropped, and panics with `APP_ENV=production`, since it signs with a key and a webhook secret of
+  its own: sign-ins, refreshes, revocations, organizations (`.organization("org_01", "Acme")`
   names one, `.verified_domain("org_01", "acme.com")` verifies a domain of it) and portal links.
   Its access tokens are signed by a key of its own and checked against its JWKS, so the real
   verification runs, and its code exchange checks PKCE as WorkOS does. Nothing reaches the
@@ -408,16 +425,23 @@ async fn members_see_their_organization(app: Application) {
 
 ## Security
 
-- Sign-in checks the state, in constant time, and PKCE; a state works once.
+- Sign-in checks the state, in constant time, and PKCE; a state works once. `/login` reads
+  nothing from the query string, so a link can't send a guest to an attacker's SSO.
 - Access tokens are checked against your environment's JWKS on every request, by WorkOS's SDK.
 - Webhook signatures are checked with a 180-second tolerance, and a header with an unknown scheme
   is refused.
 - The API key, the webhook secret and the cookie password show as `[redacted]` in `Debug`; tokens
   are sealed at rest and never logged; errors from WorkOS carry its message and request id, never
   the request.
-- A WorkOS user is linked to an existing account only by a verified email, and never to an account
-  linked to another WorkOS user. A directory's user is linked to one only on its organization's
-  verified domains.
+- A WorkOS user is linked to an existing account only by a verified email, of an account whose
+  own address is verified, and never to an account linked to another WorkOS user. Addresses are
+  compared exactly, except for case, even on a database whose collation ignores accents. A
+  directory's user is made or linked only on its organization's verified domains, and a
+  directory deletes no user who owns or belongs to another organization.
+- An address WorkOS hasn't verified doesn't keep the verification of the one it replaces, and an
+  older `user.updated` than the data applied changes nothing.
+- An Admin Portal link is only for an admin of the session's own WorkOS organization.
+- `laravel_workos::fake()` doesn't run in production.
 - Signing out revokes the WorkOS session.
 
 ## Configuration
@@ -441,8 +465,8 @@ async fn members_see_their_organization(app: Application) {
 - The default `sync_from_workos` writes the users table directly, so it dispatches no model events.
 - Listeners run after the processing commits, from memory: a worker killed in between loses their
   run, as with any work after a commit.
-- SQLite has one writer: a sign-in that loses to other writes three times in a row fails with a
-  `500`, and the person signs in again. PostgreSQL and MySQL wait instead.
+- A session's WorkOS role, which decides the Admin Portal, is its access token's: a change at
+  WorkOS counts from its next refresh, within five minutes.
 
 ## License
 

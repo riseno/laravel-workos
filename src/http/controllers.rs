@@ -13,19 +13,23 @@ use workos::user_management::{
 
 use super::session::verify;
 use super::sign_in::{PENDING_KEY, Pending, SignIn, away};
+use crate::models::directory::timestamp;
 use crate::models::session::{self, SESSION_KEY};
-use crate::models::user::key_of;
+use crate::models::user::{key_of, newest};
 use crate::{Error, HasWorkOSId, Profile, WorkOS};
 
 /// `GET /login`: sends the browser to AuthKit, which the package marks as the application's login
 /// page, so [`Authenticate`](laravel::auth::Authenticate) sends guests here. Link to it by its
-/// handler; `?organization=`, `?connection=`, `?domain=` and `?email=` choose SSO:
+/// handler:
 ///
 /// ```no_run
 /// # fn example() -> laravel::Result<()> {
 /// let url = laravel::url::route(laravel_workos::login, ())?; // http://localhost/login
 /// # Ok(()) }
 /// ```
+///
+/// It reads nothing from the query string, so a link can't choose the SSO a guest signs in
+/// through; a [`SignIn`] in a `POST` handler of yours chooses an organization's.
 ///
 /// # Errors
 ///
@@ -107,6 +111,7 @@ pub async fn authenticate<U: HasWorkOSId>(
 
     let password = workos.cookie_password()?;
     let profile = Profile::from_user(&authenticated.user);
+    let updated_at = timestamp(&authenticated.user.updated_at);
     let tokens = workos::seal_session(
         &SessionData {
             access_token: authenticated.access_token,
@@ -128,9 +133,12 @@ pub async fn authenticate<U: HasWorkOSId>(
     let organization =
         (!verified.organization_id.is_empty()).then_some(verified.organization_id.as_str());
 
-    // A transaction that reads, then writes, can lose to another writer on SQLite, so it may run
-    // again.
     let user = db::transaction_with_attempts(3, async |_| {
+        // A write first: SQLite then takes its one writer's lock now, so a sign-in waits for
+        // another instead of failing when it writes after reading.
+        if let Some(id) = &profile.id {
+            newest(id, updated_at).await?;
+        }
         let user = U::sync_from_workos(&profile).await?;
         #[cfg(feature = "organizations")]
         if let Some(workos_user) = &profile.id {

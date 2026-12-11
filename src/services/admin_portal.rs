@@ -4,84 +4,53 @@ use std::pin::Pin;
 use workos::admin_portal::GenerateLinkParams;
 use workos::{GenerateLink, GenerateLinkIntent};
 
-use crate::{Error, WorkOS};
+use crate::{Error, WorkOS, WorkOSSession};
 
-/// Starts an Admin Portal link for an organization's IT admin, where they set up SSO, Directory
-/// Sync or their domains themselves. Pick what the portal is for, then await it for the link:
+/// The WorkOS role whose members may open their organization's Admin Portal.
+const ADMIN: &str = "admin";
+
+/// Starts an Admin Portal link for the signed-in user's WorkOS organization, where its IT admin
+/// sets up SSO, Directory Sync or its domains. Pick what the portal is for, then await it for the
+/// link:
 ///
 /// ```no_run
 /// use laravel::prelude::*;
+/// use laravel_workos::WorkOSSession;
 ///
-/// pub async fn setup_sso() -> laravel::Result<Redirect> {
-///     let url = laravel_workos::admin_portal("org_01HXYZ").sso().await?;
+/// pub async fn setup_sso(workos: WorkOSSession) -> laravel::Result<Redirect> {
+///     let url = laravel_workos::admin_portal(&workos).sso().await?;
 ///     Ok(Redirect::to(url))
 /// }
 /// ```
 ///
-/// With the `organizations` feature, a laravel-organization `Organization` works in place of its
-/// WorkOS id.
-pub fn admin_portal(organization: impl Into<PortalOrganization>) -> AdminPortal {
+/// The portal can point the organization's SSO at any identity provider, so the link is only for
+/// the session's own organization, and only when the session's WorkOS role there is `admin`;
+/// anyone else gets [`Error::NotAdmin`], a `403`. A link for another organization, as for a
+/// support tool of yours, comes from the SDK, `WorkOS::client()?.admin_portal()`, which checks
+/// nothing, so authorize it yourself.
+pub fn admin_portal(workos: &WorkOSSession) -> AdminPortal {
     AdminPortal {
-        organization: organization.into(),
-    }
-}
-
-/// The organization a portal link is for: a WorkOS id (`org_...`), or, with the `organizations`
-/// feature, a laravel-organization `Organization` linked to one.
-///
-/// ```
-/// let organization: laravel_workos::PortalOrganization = "org_01HXYZ".into();
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PortalOrganization {
-    /// WorkOS's id for the organization.
-    WorkOS(String),
-    /// A laravel-organization organization: its key and name.
-    #[cfg(feature = "organizations")]
-    Local { id: i64, name: String },
-}
-
-impl From<&str> for PortalOrganization {
-    fn from(id: &str) -> Self {
-        Self::WorkOS(id.to_owned())
-    }
-}
-
-impl From<String> for PortalOrganization {
-    fn from(id: String) -> Self {
-        Self::WorkOS(id)
-    }
-}
-
-impl From<&String> for PortalOrganization {
-    fn from(id: &String) -> Self {
-        Self::WorkOS(id.clone())
-    }
-}
-
-#[cfg(feature = "organizations")]
-impl From<&laravel_organization::Organization> for PortalOrganization {
-    fn from(organization: &laravel_organization::Organization) -> Self {
-        Self::Local {
-            id: organization.id,
-            name: organization.name.clone(),
-        }
+        organization: workos
+            .organization_id
+            .clone()
+            .filter(|_| workos.role.as_deref() == Some(ADMIN)),
     }
 }
 
 /// [`admin_portal`]'s organization, waiting for what the portal is for.
 #[derive(Debug, Clone)]
-#[must_use = "pick what the portal is for, as in `admin_portal(id).sso().await?`"]
+#[must_use = "pick what the portal is for, as in `admin_portal(&workos).sso().await?`"]
 pub struct AdminPortal {
-    organization: PortalOrganization,
+    /// The session's organization, when the session may open its portal.
+    organization: Option<String>,
 }
 
 impl AdminPortal {
     /// A portal that sets up SSO.
     ///
     /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let url = laravel_workos::admin_portal("org_01HXYZ").sso().await?;
+    /// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+    /// let url = laravel_workos::admin_portal(&workos).sso().await?;
     /// # Ok(()) }
     /// ```
     pub fn sso(self) -> PortalLink {
@@ -91,8 +60,8 @@ impl AdminPortal {
     /// A portal that sets up Directory Sync.
     ///
     /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let url = laravel_workos::admin_portal("org_01HXYZ").directory_sync().await?;
+    /// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+    /// let url = laravel_workos::admin_portal(&workos).directory_sync().await?;
     /// # Ok(()) }
     /// ```
     pub fn directory_sync(self) -> PortalLink {
@@ -102,8 +71,8 @@ impl AdminPortal {
     /// A portal that verifies the organization's domains.
     ///
     /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let url = laravel_workos::admin_portal("org_01HXYZ").domain_verification().await?;
+    /// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+    /// let url = laravel_workos::admin_portal(&workos).domain_verification().await?;
     /// # Ok(()) }
     /// ```
     pub fn domain_verification(self) -> PortalLink {
@@ -113,8 +82,8 @@ impl AdminPortal {
     /// A portal that shows the organization's audit logs.
     ///
     /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let url = laravel_workos::admin_portal("org_01HXYZ").audit_logs().await?;
+    /// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+    /// let url = laravel_workos::admin_portal(&workos).audit_logs().await?;
     /// # Ok(()) }
     /// ```
     pub fn audit_logs(self) -> PortalLink {
@@ -124,8 +93,8 @@ impl AdminPortal {
     /// A portal that sets up log streams of the audit logs.
     ///
     /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let url = laravel_workos::admin_portal("org_01HXYZ").log_streams().await?;
+    /// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+    /// let url = laravel_workos::admin_portal(&workos).log_streams().await?;
     /// # Ok(()) }
     /// ```
     pub fn log_streams(self) -> PortalLink {
@@ -135,8 +104,8 @@ impl AdminPortal {
     /// A portal that renews an SSO connection's certificate.
     ///
     /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let url = laravel_workos::admin_portal("org_01HXYZ").certificate_renewal().await?;
+    /// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+    /// let url = laravel_workos::admin_portal(&workos).certificate_renewal().await?;
     /// # Ok(()) }
     /// ```
     pub fn certificate_renewal(self) -> PortalLink {
@@ -157,8 +126,8 @@ impl AdminPortal {
 /// minutes, so make it when they click, not ahead of time.
 ///
 /// ```no_run
-/// # async fn example() -> laravel::Result<()> {
-/// let url = laravel_workos::admin_portal("org_01HXYZ")
+/// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+/// let url = laravel_workos::admin_portal(&workos)
 ///     .sso()
 ///     .return_url("/settings")
 ///     .success_url("/settings/sso")
@@ -166,9 +135,9 @@ impl AdminPortal {
 /// # Ok(()) }
 /// ```
 #[derive(Debug, Clone)]
-#[must_use = "await the link, as in `admin_portal(id).sso().await?`"]
+#[must_use = "await the link, as in `admin_portal(&workos).sso().await?`"]
 pub struct PortalLink {
-    organization: PortalOrganization,
+    organization: Option<String>,
     intent: GenerateLinkIntent,
     return_url: Option<String>,
     success_url: Option<String>,
@@ -178,8 +147,8 @@ impl PortalLink {
     /// Where the portal's "back" link goes: a path of the application, or a URL.
     ///
     /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let url = laravel_workos::admin_portal("org_01HXYZ").sso().return_url("/settings").await?;
+    /// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+    /// let url = laravel_workos::admin_portal(&workos).sso().return_url("/settings").await?;
     /// # Ok(()) }
     /// ```
     pub fn return_url(mut self, url: &str) -> Self {
@@ -190,8 +159,8 @@ impl PortalLink {
     /// Where the portal sends the admin once they're done: a path of the application, or a URL.
     ///
     /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let url = laravel_workos::admin_portal("org_01HXYZ").sso().success_url("/settings/sso").await?;
+    /// # async fn example(workos: laravel_workos::WorkOSSession) -> laravel::Result<()> {
+    /// let url = laravel_workos::admin_portal(&workos).sso().success_url("/settings/sso").await?;
     /// # Ok(()) }
     /// ```
     pub fn success_url(mut self, url: &str) -> Self {
@@ -199,19 +168,8 @@ impl PortalLink {
         self
     }
 
-    // Without the `organizations` feature, a WorkOS id is the only kind of organization.
-    #[cfg_attr(
-        not(feature = "organizations"),
-        allow(clippy::infallible_destructuring_match)
-    )]
     async fn generate(self) -> laravel::Result<String> {
-        let organization = match self.organization {
-            PortalOrganization::WorkOS(id) => id,
-            #[cfg(feature = "organizations")]
-            PortalOrganization::Local { id, name } => crate::models::organization::workos_id_of(id)
-                .await?
-                .ok_or(Error::NotLinked(name))?,
-        };
+        let organization = self.organization.ok_or(Error::NotAdmin)?;
         let link = WorkOS::current()
             .await?
             .client()?

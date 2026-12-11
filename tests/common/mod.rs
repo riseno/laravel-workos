@@ -19,11 +19,14 @@ use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::Json;
+use laravel::http::Redirect;
 use laravel::model::{self, model};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
+use laravel::validation::Valid;
 use laravel_workos::{
-    HasWorkOSId, UserCreated, WebhookReceived, WorkOSFake, WorkOSServiceProvider, WorkOSSession,
+    HasWorkOSId, SignIn, UserCreated, WebhookReceived, WorkOSFake, WorkOSServiceProvider,
+    WorkOSSession,
 };
 use serde_json::{Value, json};
 
@@ -83,6 +86,23 @@ pub async fn dashboard(user: Authenticated<User>, workos: WorkOSSession) -> Json
 /// `GET /me`: the signed-in user's WorkOS session, for a JSON client.
 pub async fn me(workos: WorkOSSession) -> Json<Value> {
     Json(json!({ "session": workos.session_id }))
+}
+
+/// `GET /portal`: an Admin Portal link for the signed-in user's organization.
+pub async fn portal(workos: WorkOSSession) -> laravel::Result<String> {
+    laravel_workos::admin_portal(&workos).sso().await
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct WorkEmail {
+    #[validate(required, email)]
+    email: String,
+}
+
+/// `POST /sso`: SSO by the work email a form gives, as the README's handler.
+pub async fn sso(sign_in: SignIn, form: Valid<WorkEmail>) -> laravel::Result<Redirect> {
+    sign_in.email(&form.email).redirect()
 }
 
 /// Several instances of one application on one database.
@@ -238,6 +258,8 @@ pub fn configure(
             routing.web(|route| {
                 route.get("/dashboard", dashboard).middleware(Authenticate);
                 route.get("/me", me);
+                route.get("/portal", portal);
+                route.post("/sso", sso);
             });
         })
         .with_events(move |events, _| {

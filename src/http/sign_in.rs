@@ -32,9 +32,10 @@ pub(crate) struct Pending {
 /// }
 /// ```
 ///
-/// It reads `organization`, `connection`, `domain` and `email` from the query string, so
-/// `/login?organization=org_01HXYZ` goes straight to that organization's SSO. A handler of yours
-/// can choose them instead, as one that asks for a work email first:
+/// A handler of yours can choose an organization's SSO, as one that asks for a work email first.
+/// Route it as a `POST`, so the `web` group's CSRF check guards it: a link that chose the SSO
+/// could send a guest to an attacker's identity provider, which signs anyone in as the attacker.
+/// For the same reason the package's `/login` reads nothing from the query string.
 ///
 /// ```no_run
 /// use laravel::prelude::*;
@@ -199,20 +200,14 @@ impl<S: Send + Sync> FromRequestParts<S> for SignIn {
     type Rejection = laravel::Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> laravel::Result<Self> {
-        let query = parts.uri.query().unwrap_or_default();
-        let mut hints: std::collections::HashMap<String, String> =
-            url::form_urlencoded::parse(query.as_bytes())
-                .into_owned()
-                .collect();
-        let mut hint = |name: &str| hints.remove(name).filter(|value| !value.is_empty());
         Ok(Self {
             workos: WorkOS::current().await?,
             session: parts.extensions.get::<Session>().cloned(),
             inertia: parts.headers.contains_key("x-inertia"),
-            organization: hint("organization"),
-            connection: hint("connection"),
-            domain: hint("domain"),
-            email: hint("email"),
+            organization: None,
+            connection: None,
+            domain: None,
+            email: None,
             sign_up: false,
         })
     }

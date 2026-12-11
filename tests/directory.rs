@@ -1,6 +1,6 @@
 //! Directory Sync: users provisioned and deprovisioned from directory events, idempotently and
-//! in any order, linked to existing accounts only on their organization's verified domains, and
-//! kept unless the provider says to delete the ones it made.
+//! in any order, made or linked only on their organization's verified domains, and kept unless
+//! the provider says to delete the ones it made.
 
 mod common;
 
@@ -16,6 +16,16 @@ fn directory_user(id: &str, email: &str, updated_at: &str) -> Value {
         fixture("dsync.user.created")["data"].clone(),
         json!({ "id": id, "email": email, "updated_at": updated_at }),
     )
+}
+
+/// The fake, with Foo Corp's domains, `foo-corp.com` and `example.com`, verified: Directory Sync
+/// provisions only on them.
+async fn fake(cluster: &common::Cluster) -> laravel_workos::WorkOSFake {
+    cluster
+        .fake(0)
+        .await
+        .verified_domain(&foo_corp(), "foo-corp.com")
+        .verified_domain(&foo_corp(), "example.com")
 }
 
 /// The WorkOS organization the fixtures' directory belongs to, Foo Corp.
@@ -36,7 +46,7 @@ async fn user_named(cluster: &common::Cluster, email: &str) -> Option<User> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provisioned_directory_user_becomes_one_local_user_however_often_its_sent() {
     let cluster = cluster(1).await;
-    let workos = cluster.fake(0).await;
+    let workos = fake(&cluster).await;
     let events = cluster
         .run(async || event::fake().only::<DirectoryUserCreated>())
         .await;
@@ -92,7 +102,7 @@ async fn a_provisioned_directory_user_becomes_one_local_user_however_often_its_s
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_event_with_older_data_changes_nothing() {
     let cluster = cluster(1).await;
-    let workos = cluster.fake(0).await;
+    let workos = fake(&cluster).await;
 
     // The update arrives first, then the creation it follows.
     let newer = with(
@@ -152,7 +162,7 @@ async fn a_late_event_with_older_data_changes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deprovisioning_keeps_the_local_user_by_default() {
     let cluster = cluster(1).await;
-    let workos = cluster.fake(0).await;
+    let workos = fake(&cluster).await;
     let events = cluster
         .run(async || event::fake().only::<DirectoryUserDeleted>())
         .await;
@@ -184,16 +194,14 @@ async fn deprovisioning_keeps_the_local_user_by_default() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn told_to_it_deletes_the_users_the_directory_made_and_keeps_the_others() {
     let cluster = cluster_with(1, |_| provider().delete_deprovisioned_users()).await;
-    let workos = cluster
-        .fake(0)
-        .await
-        .verified_domain(&foo_corp(), "example.com");
-    // Taylor had an account before her directory linked it.
+    let workos = fake(&cluster).await;
+    // Taylor had an account, her address verified, before her directory linked it.
     cluster
         .run(async || {
             create!(User {
                 name: "Taylor",
-                email: "taylor@example.com"
+                email: "taylor@example.com",
+                email_verified_at: Some(laravel::now().timestamp()),
             })
             .await
             .unwrap()
@@ -251,7 +259,8 @@ async fn existing_accounts_are_linked_only_on_the_organizations_verified_domains
         .run(async || {
             let veda = create!(User {
                 name: "Veda",
-                email: "veda@foo-corp.com"
+                email: "veda@foo-corp.com",
+                email_verified_at: Some(laravel::now().timestamp()),
             });
             let dana = create!(User {
                 name: "Dana",
@@ -288,8 +297,12 @@ async fn existing_accounts_are_linked_only_on_the_organizations_verified_domains
         (untouched.name.as_str(), untouched.email_verified_at),
         ("Dana", None)
     );
-    // An address outside the domains that nobody has is the directory's new account.
-    assert!(user_named(&cluster, "new@other.example").await.is_some());
+    // An address outside the domains that nobody has makes no account either: the person's own
+    // sign-up would land in one.
+    events.assert_dispatched_where::<DirectoryUserCreated>(|event| {
+        event.directory_user.id == "directory_user_03" && event.user_id.is_none()
+    });
+    assert!(user_named(&cluster, "new@other.example").await.is_none());
     #[cfg(feature = "organizations")]
     {
         use laravel_organization::{HasOrganizations, Organization};
@@ -314,7 +327,7 @@ async fn existing_accounts_are_linked_only_on_the_organizations_verified_domains
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_directory_deprovisions_all_its_users() {
     let cluster = cluster_with(1, |_| provider().delete_deprovisioned_users()).await;
-    let workos = cluster.fake(0).await;
+    let workos = fake(&cluster).await;
     let directory = fixture("dsync.deleted")["data"].clone();
     for (id, email) in [
         ("directory_user_01", "a@example.com"),

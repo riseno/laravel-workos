@@ -106,11 +106,12 @@ pub(crate) async fn sync_user(person: &Person<'_>) -> laravel::Result<Option<i64
     }
 }
 
-/// Makes or updates the local user, and their membership with their groups' role. An account that
-/// has their email already is theirs only when the organization's directory linked it before, or
-/// the email is on one of the organization's verified domains; otherwise one customer's directory
-/// could bring another company's user into its organization, so the account is left alone, and
-/// the person keeps the local user they had, if any.
+/// Makes or updates the local user, and their membership with their groups' role, only on one of
+/// the organization's verified domains, or for the account its directory linked before. Otherwise
+/// one customer's directory could make an account for another company's address, which that
+/// person's own sign-up would then land in, or bring another company's user into its
+/// organization. An account whose own address nobody verified isn't linked either, as whoever
+/// registered it could still sign in to it. The person keeps the local user they had, if any.
 async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result<Option<i64>> {
     let Some(profile) = Profile::from_directory(person.email, person.first_name, person.last_name)
     else {
@@ -121,14 +122,21 @@ async fn provision(person: &Person<'_>, user_id: Option<i64>) -> laravel::Result
     };
     let users = laravel::resolve::<Users>().await?;
     let account = (users.find_by_email)(profile.email.clone()).await?;
-    if let Some(account) = account
-        && !linked_by(person.organization_id, account).await?
-        && !on_verified_domain(person.organization_id, &profile.email).await?
-    {
+    let refused = match account {
+        Some((key, _)) if linked_by(person.organization_id, key).await? => None,
+        Some((_, false)) => Some(
+            "a directory lists the email of an account here whose address isn't verified, so it isn't linked: the account's owner can verify it",
+        ),
+        _ if on_verified_domain(person.organization_id, &profile.email).await? => None,
+        _ => Some(
+            "a directory lists an email outside its organization's verified domains, so the person isn't provisioned: verify the email's domain for the organization in WorkOS",
+        ),
+    };
+    if let Some(reason) = refused {
         tracing::warn!(
             directory_user = person.id,
             organization = person.organization_id,
-            "a directory lists an email an account here has, outside its organization's verified domains, so the account isn't linked: verify the email's domain for the organization in WorkOS to link it"
+            "{reason}"
         );
         return Ok(user_id);
     }
@@ -175,7 +183,9 @@ async fn on_verified_domain(organization_id: &str, email: &str) -> laravel::Resu
 }
 
 /// Takes the person out of the directory's organization, and deletes the local user when the
-/// provider says to and the directory made them.
+/// provider says to and the directory made them, unless they own or belong to another
+/// organization, whose data a directory doesn't control: deleting them would trash the ones they
+/// own.
 async fn deprovision(
     directory_user_id: &str,
     organization_id: &str,
@@ -192,18 +202,28 @@ async fn deprovision(
         .filter(col("id").eq(directory_user_id))
         .value("created_user")
         .await?;
-    if created == Some(true)
-        && laravel::resolve::<Provisioning>()
+    if created != Some(true)
+        || !laravel::resolve::<Provisioning>()
             .await?
             .delete_deprovisioned
     {
-        let users = laravel::resolve::<Users>().await?;
-        (users.delete)(user_id).await?;
-        db::table(USERS)
-            .filter(col("user_id").eq(user_id))
-            .update(values! { user_id: None::<i64> })
-            .await?;
+        return Ok(());
     }
+    let users = laravel::resolve::<Users>().await?;
+    #[cfg(feature = "organizations")]
+    if (users.in_an_organization)(user_id).await? {
+        tracing::warn!(
+            directory_user = directory_user_id,
+            user = user_id,
+            "a deprovisioned user the directory made is kept, as they own or belong to another organization: delete them yourself if that's right"
+        );
+        return Ok(());
+    }
+    (users.delete)(user_id).await?;
+    db::table(USERS)
+        .filter(col("user_id").eq(user_id))
+        .update(values! { user_id: None::<i64> })
+        .await?;
     Ok(())
 }
 

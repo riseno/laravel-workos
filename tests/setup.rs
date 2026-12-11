@@ -56,9 +56,18 @@ async fn without_its_keys_a_sign_in_says_which_to_set() {
 async fn an_admin_portal_link_is_one_line() {
     let cluster = cluster(1).await;
     let workos = cluster.fake(0).await;
+    // An admin of `org_01`, as `WorkOSSession` gives a handler one.
+    let admin = laravel_workos::WorkOSSession {
+        session_id: "session_01".to_owned(),
+        user: serde_json::from_value(FakeUser::new("user_01").into()).unwrap(),
+        organization_id: Some("org_01".to_owned()),
+        role: Some("admin".to_owned()),
+        permissions: Vec::new(),
+        impersonator: None,
+    };
     let url = cluster
         .run(async || {
-            laravel_workos::admin_portal("org_01")
+            laravel_workos::admin_portal(&admin)
                 .directory_sync()
                 .return_url("/settings")
                 .success_url("https://example.com/done")
@@ -78,27 +87,43 @@ async fn an_admin_portal_link_is_one_line() {
             && request.body["success_url"] == "https://example.com/done"
     });
     for (link, intent) in [
-        (laravel_workos::admin_portal("org_01").sso(), "sso"),
+        (laravel_workos::admin_portal(&admin).sso(), "sso"),
         (
-            laravel_workos::admin_portal("org_01").domain_verification(),
+            laravel_workos::admin_portal(&admin).domain_verification(),
             "domain_verification",
         ),
         (
-            laravel_workos::admin_portal("org_01").audit_logs(),
+            laravel_workos::admin_portal(&admin).audit_logs(),
             "audit_logs",
         ),
         (
-            laravel_workos::admin_portal("org_01").log_streams(),
+            laravel_workos::admin_portal(&admin).log_streams(),
             "log_streams",
         ),
         (
-            laravel_workos::admin_portal("org_01").certificate_renewal(),
+            laravel_workos::admin_portal(&admin).certificate_renewal(),
             "certificate_renewal",
         ),
     ] {
         cluster.run(async || link.await.unwrap()).await;
         workos.assert_sent(|request| request.body["intent"] == intent);
     }
+
+    // A member of the organization gets no link, and says why.
+    let member = laravel_workos::WorkOSSession {
+        role: Some("member".to_owned()),
+        ..admin
+    };
+    let error = cluster
+        .run(async || {
+            laravel_workos::admin_portal(&member)
+                .sso()
+                .await
+                .unwrap_err()
+        })
+        .await;
+    assert!(error.is::<Error>(), "{error}");
+    assert!(error.to_string().contains("Only an admin"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

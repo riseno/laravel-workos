@@ -28,8 +28,8 @@ pub use crate::models::WorkOSOrganization;
 pub use crate::models::{HasWorkOSId, Profile, UserKey};
 pub use crate::service_provider::WorkOSServiceProvider;
 pub use crate::services::{
-    AdminPortal, FakeRequest, FakeUser, FakeWebhook, PortalLink, PortalOrganization, WorkOS,
-    WorkOSFake, admin_portal, fake,
+    AdminPortal, FakeRequest, FakeUser, FakeWebhook, PortalLink, WorkOS, WorkOSFake, admin_portal,
+    fake,
 };
 /// WorkOS's Rust SDK, the `workos` crate, which this package is built on: its types appear in the
 /// events and in [`WorkOSSession`], and [`WorkOS::client`] hands out its client.

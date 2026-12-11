@@ -197,7 +197,10 @@ async fn process(event: EventSchema) -> laravel::Result<()> {
         "user.updated" => {
             let user: workos::User = data(&event)?;
             let mut user_id = local_user(&user.id).await?;
-            if user_id.is_some() {
+            if user_id.is_some()
+                && crate::models::user::newest(&user.id, directory::timestamp(&user.updated_at))
+                    .await?
+            {
                 let users = laravel::resolve::<Users>().await?;
                 user_id = Some((users.sync)(Profile::from_user(&user)).await?);
             }

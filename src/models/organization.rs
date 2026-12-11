@@ -57,7 +57,7 @@ impl WorkOSOrganization for Organization {
     }
 }
 
-pub(crate) async fn workos_id_of(organization_id: i64) -> laravel::Result<Option<String>> {
+async fn workos_id_of(organization_id: i64) -> laravel::Result<Option<String>> {
     db::table(ORGANIZATIONS)
         .filter(col("organization_id").eq(organization_id))
         .value("workos_id")

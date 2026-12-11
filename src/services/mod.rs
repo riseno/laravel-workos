@@ -6,6 +6,6 @@ mod fake;
 mod service;
 mod transport;
 
-pub use self::admin_portal::{AdminPortal, PortalLink, PortalOrganization, admin_portal};
+pub use self::admin_portal::{AdminPortal, PortalLink, admin_portal};
 pub use self::fake::{FakeRequest, FakeUser, FakeWebhook, WorkOSFake, fake};
 pub use self::service::WorkOS;

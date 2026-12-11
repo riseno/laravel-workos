@@ -31,47 +31,20 @@ async fn login_sends_the_browser_to_authkit_with_a_state_and_a_pkce_challenge() 
     assert!(query["state"].len() >= 32);
     assert!(!query.contains_key("screen_hint"));
 
-    // SSO for an organization, a connection or an email's domain goes straight to it.
-    let organization = query_of(
+    // A handler of the application's chooses SSO, from a form: the work email's domain.
+    let sso = query_of(
         cluster
             .app()
-            .get("/login?organization=org_01")
-            .await
-            .header("location")
-            .unwrap(),
-    );
-    assert_eq!(organization["organization_id"], "org_01");
-    assert!(!organization.contains_key("provider"));
-    let connection = query_of(
-        cluster
-            .app()
-            .get("/login?connection=conn_01")
-            .await
-            .header("location")
-            .unwrap(),
-    );
-    assert_eq!(connection["connection_id"], "conn_01");
-    let email = query_of(
-        cluster
-            .app()
-            .get("/login?email=dana%40acme.com")
+            .post("/sso")
+            .form(serde_json::json!({ "email": "dana@acme.com" }))
             .await
             .header("location")
             .unwrap(),
     );
     assert_eq!(
-        (email["login_hint"].as_str(), email["domain_hint"].as_str()),
+        (sso["login_hint"].as_str(), sso["domain_hint"].as_str()),
         ("dana@acme.com", "acme.com")
     );
-    let domain = query_of(
-        cluster
-            .app()
-            .get("/login?domain=acme.com")
-            .await
-            .header("location")
-            .unwrap(),
-    );
-    assert_eq!(domain["domain_hint"], "acme.com");
 
     // Sign-up is AuthKit's page too.
     let register = query_of(
@@ -238,7 +211,8 @@ async fn an_existing_account_is_linked_by_a_verified_email_and_never_taken_over(
         .run(async || {
             let taylor = create!(User {
                 name: "Taylor",
-                email: "taylor@example.com"
+                email: "taylor@example.com",
+                email_verified_at: Some(laravel::now().timestamp()),
             })
             .await
             .unwrap();
@@ -253,7 +227,7 @@ async fn an_existing_account_is_linked_by_a_verified_email_and_never_taken_over(
         })
         .await;
 
-    // A verified address links the account that has it.
+    // A verified address links the account that has it, its own address verified too.
     workos
         .sign_in(
             cluster.app(),

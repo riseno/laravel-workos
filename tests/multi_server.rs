@@ -51,8 +51,21 @@ async fn one_webhook_delivered_to_two_servers_at_once_is_processed_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn two_events_about_one_new_person_on_two_servers_make_one_user() {
     let cluster = cluster(2).await;
-    let fakes = [cluster.fake(0).await, cluster.fake(1).await];
     let added = fixture("dsync.group.user_added")["data"].clone();
+    let organization = added["user"]["organization_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fakes = [
+        cluster
+            .fake(0)
+            .await
+            .verified_domain(&organization, "example.com"),
+        cluster
+            .fake(1)
+            .await
+            .verified_domain(&organization, "example.com"),
+    ];
 
     for round in 0..10 {
         let email = format!("person{round}@example.com");
@@ -160,18 +173,9 @@ async fn two_sign_ins_into_one_new_organization_on_two_servers_make_one_owned_as
             fakes[0].sign_in(&cluster.apps[0], people[0].clone()),
             fakes[1].sign_in(&cluster.apps[1], people[1].clone()),
         );
-        for (server, response) in [a, b].into_iter().enumerate() {
-            // SQLite has one writer, and a sign-in that loses to the other three times fails; the
-            // person signs in again. PostgreSQL and MySQL wait for the other instead.
-            if std::env::var("TEST_DATABASE_URL").is_err() && response.status().is_server_error() {
-                fakes[server]
-                    .sign_in(&cluster.apps[server], people[server].clone())
-                    .await
-                    .assert_redirect_to("/");
-            } else {
-                response.assert_redirect_to("/");
-            }
-        }
+        // On SQLite too, whose one writer the other sign-in waits for.
+        a.assert_redirect_to("/");
+        b.assert_redirect_to("/");
         let (organizations, owner, members) = cluster
             .run(async || {
                 let made = Organization::find_by_workos_id(&organization)

@@ -51,17 +51,19 @@ pub enum Error {
     #[status(400)]
     InvalidWebhook(String),
 
-    /// An organization that isn't linked to a WorkOS organization yet: its name.
+    /// Someone asked for an Admin Portal link who isn't an admin of their session's WorkOS
+    /// organization, or whose session is in none.
     #[error(
-        "The organization `{0}` isn't linked to a WorkOS organization yet: a member signing in through it links it, or pass its WorkOS id (org_...)."
+        "Only an admin of a WorkOS organization can open its Admin Portal: sign in to the organization as one of its admins."
     )]
-    #[status(422)]
-    NotLinked(String),
+    #[status(403)]
+    NotAdmin,
 
     /// Someone signed in with an email that an account here already has, which their WorkOS user
-    /// can't take: the address isn't verified, or the account is linked to another WorkOS user.
+    /// can't take: WorkOS hasn't verified the address, the account hasn't either, or the account
+    /// is linked to another WorkOS user.
     #[error(
-        "An account with {0} already exists, and this sign-in can't be linked to it: verify the email address with WorkOS, or sign in as the account's owner."
+        "An account with {0} already exists, and this sign-in can't be linked to it: verify the email address on that account first, and with WorkOS, or sign in to it as you did before."
     )]
     #[status(409)]
     AccountExists(String),

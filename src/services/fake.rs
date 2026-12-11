@@ -51,9 +51,14 @@ const ACCESS_TOKEN_SECONDS: u64 = 300;
 /// # Panics
 ///
 /// Outside an application that registers the [`WorkOSServiceProvider`](crate::WorkOSServiceProvider),
-/// as a `#[laravel::test]` with the provider is.
+/// as a `#[laravel::test]` with the provider is, and with `APP_ENV=production`: the fake signs
+/// tokens with a key of its own and webhooks with a secret anyone can read here.
 #[must_use = "keep the fake while the test runs, as in `let workos = laravel_workos::fake();`"]
 pub fn fake() -> WorkOSFake {
+    assert!(
+        !laravel::config().app.env.is_production(),
+        "laravel_workos::fake() is for tests, and this application runs with APP_ENV=production"
+    );
     let workos = laravel_core::container::built::<WorkOS>("laravel_workos::fake()");
     let state = Arc::new(FakeState::new(workos.client_id()));
     workos.fake_with(Arc::clone(&state));

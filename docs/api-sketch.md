@@ -266,6 +266,10 @@ and tokens never appear in `Debug`, logs or errors.
 - `Error::from_sdk` is public, for code that calls the SDK through `WorkOS::client()`.
 - The fake gained `.organization(id, name)`, for the organization names that `get_organization`
   answers, and `FakeRequest`, the type `sent()` returns.
+- After the security review: `admin_portal` takes the signed-in `WorkOSSession`, and links only
+  for an admin of its organization (`Error::NotAdmin`, which replaced `NotLinked`; the
+  `PortalOrganization` forms went). `SignIn` reads no SSO hints from the query string. A
+  `workos_users` table keeps each WorkOS user's last applied `updated_at`.
 
 ## Left out of pass 1, on purpose
 

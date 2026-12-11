@@ -389,7 +389,9 @@ async fn directory_groups_give_roles_by_the_providers_mapping() {
     let workos = cluster
         .fake(0)
         .await
-        .organization(organization_id.as_str().unwrap(), "Foo Corp");
+        .organization(organization_id.as_str().unwrap(), "Foo Corp")
+        .verified_domain(organization_id.as_str().unwrap(), "foo-corp.com")
+        .verified_domain(organization_id.as_str().unwrap(), "example.com");
     let added = fixture("dsync.group.user_added")["data"].clone();
     let admins = with(
         added.clone(),
@@ -473,49 +475,4 @@ async fn directory_groups_give_roles_by_the_providers_mapping() {
         .await
         .assert_ok();
     assert_eq!(role_of(&cluster, &eric, &foo).await, None);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_admin_portal_link_takes_a_linked_organization() {
-    let cluster = cluster(1).await;
-    let workos = cluster.fake(0).await.organization("org_01", "Acme");
-    workos
-        .sign_in(
-            cluster.app(),
-            FakeUser::new("user_dana").organization("org_01", "admin"),
-        )
-        .await;
-    let acme = organization(&cluster, "org_01").await;
-    let url = cluster
-        .run(async || laravel_workos::admin_portal(&acme).sso().await.unwrap())
-        .await;
-    assert!(url.starts_with("https://setup.workos.com/portal/launch"));
-    workos.assert_sent(|request| {
-        request.path == "/portal/generate_link" && request.body["organization"] == "org_01"
-    });
-
-    // One that isn't linked says how it gets linked.
-    let local = cluster
-        .run(async || {
-            laravel::model::create!(Organization {
-                name: "Local",
-                owner_id: acme.owner_id
-            })
-            .await
-            .unwrap()
-        })
-        .await;
-    let error = cluster
-        .run(async || {
-            laravel_workos::admin_portal(&local)
-                .sso()
-                .await
-                .unwrap_err()
-                .to_string()
-        })
-        .await;
-    assert!(
-        error.contains("isn't linked to a WorkOS organization yet"),
-        "{error}"
-    );
 }

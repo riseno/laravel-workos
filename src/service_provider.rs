@@ -9,7 +9,7 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::console::Prune;
-use crate::models::user::{find, key_of};
+use crate::models::user::{accounts_with, email_verified, find, key_of};
 use crate::{
     Error, HasWorkOSId, Profile, ValidateSessionWithWorkOS, WorkOS, WorkOSConfig, authenticate,
     login, logout, register, webhook,
@@ -18,6 +18,9 @@ use crate::{
 laravel::db::migrations!(fn migrations = "database/migrations");
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + Send>>;
+
+/// An account's key, and whether its own `email_verified_at` is set.
+type Account = (i64, bool);
 
 /// The provider's `choose_owner_using`, which knows the user type.
 #[cfg(feature = "organizations")]
@@ -284,9 +287,13 @@ pub(crate) struct Users {
     /// The local user for a profile, made or updated: their key.
     pub(crate) sync: fn(Profile) -> BoxFuture<i64>,
     pub(crate) find_by_workos_id: fn(String) -> BoxFuture<Option<i64>>,
-    pub(crate) find_by_email: fn(String) -> BoxFuture<Option<i64>>,
+    /// The account with the address.
+    pub(crate) find_by_email: fn(String) -> BoxFuture<Option<Account>>,
     /// Deletes the user as `user.delete()` does, with its model events.
     pub(crate) delete: fn(i64) -> BoxFuture<()>,
+    /// Whether the user owns or belongs to an organization that isn't trashed.
+    #[cfg(feature = "organizations")]
+    pub(crate) in_an_organization: fn(i64) -> BoxFuture<bool>,
     /// Makes the user a member of the organization, which the WorkOS organization of the id is
     /// linked to, with the role, or takes them out with `None`.
     #[cfg(feature = "organizations")]
@@ -309,10 +316,11 @@ impl Users {
             },
             find_by_email: |email| {
                 Box::pin(async move {
-                    laravel::db::table(U::META.table)
-                        .filter(laravel::db::col("email").eq(email))
-                        .value(U::META.key.name())
-                        .await
+                    Ok(accounts_with::<U>(&email)
+                        .await?
+                        .iter()
+                        .max_by_key(|user| email_verified(*user))
+                        .map(|user| (key_of(user), email_verified(user))))
                 })
             },
             delete: |key| {
@@ -320,6 +328,15 @@ impl Users {
                     match find::<U>(key).await? {
                         Some(user) => laravel::model::__delete(user).await,
                         None => Ok(()),
+                    }
+                })
+            },
+            #[cfg(feature = "organizations")]
+            in_an_organization: |key| {
+                Box::pin(async move {
+                    match find::<U>(key).await? {
+                        Some(user) => Ok(!user.organizations().await?.is_empty()),
+                        None => Ok(false),
                     }
                 })
             },

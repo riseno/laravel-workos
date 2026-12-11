@@ -1,6 +1,7 @@
 use laravel::auth::Authenticatable;
-use laravel::db::{self, Value, Values, col};
+use laravel::db::{self, Value, Values, col, values};
 use laravel::model::Model;
+use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -124,11 +125,11 @@ pub trait HasWorkOSId: Authenticatable + Model<Key: UserKey> + Member {
     /// The local user for a person WorkOS describes, made or brought up to date: on each sign-in,
     /// and for each user Directory Sync provisions.
     ///
-    /// It finds them by `workos_id`, else by their email when WorkOS says it's verified (and
-    /// links them), else creates them; then writes the columns the model has among `workos_id`,
-    /// `email`, `name`, `first_name`, `last_name`, `avatar` and `email_verified_at`. The writes go
-    /// straight to the table, so they dispatch no model events; override it with `create!` and
-    /// `update!` when listeners of your own need them:
+    /// It finds them by `workos_id`, else by their email when WorkOS says it's verified and the
+    /// account's own `email_verified_at` is set (and links them), else creates them; then writes
+    /// the columns the model has among `workos_id`, `email`, `name`, `first_name`, `last_name`,
+    /// `avatar` and `email_verified_at`. The writes go straight to the table, so they dispatch no
+    /// model events; override it with `create!` and `update!` when listeners of your own need them:
     ///
     /// ```no_run
     /// # use laravel::model::model;
@@ -178,7 +179,8 @@ pub struct Profile {
     pub id: Option<String>,
     /// Their email address, lowercase.
     pub email: String,
-    /// Whether WorkOS verified the address, or the customer's directory vouches for it.
+    /// Whether WorkOS verified the address, or the customer's directory vouches for it, on one of
+    /// its organization's verified domains.
     pub email_verified: bool,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
@@ -238,6 +240,34 @@ impl Profile {
     }
 }
 
+/// The table that keeps, for each WorkOS user, the `updated_at` of the data last applied to their
+/// local user.
+const SYNCED: &str = "workos_users";
+
+/// Records that the WorkOS user `id`'s data as of `at` is applied, unless newer data was: whether
+/// it's the newest. WorkOS delivers events in any order, so a late `user.updated` changes nothing.
+pub(crate) async fn newest(id: &str, at: Timestamp) -> laravel::Result<bool> {
+    let inserted = db::table(SYNCED)
+        .insert_or_ignore(values! { id: id, synced_at: at })
+        .await?;
+    if inserted > 0 {
+        return Ok(true);
+    }
+    let synced_at: Option<Timestamp> = db::table(SYNCED)
+        .filter(col("id").eq(id))
+        .lock_for_update()
+        .value("synced_at")
+        .await?;
+    if synced_at.is_some_and(|synced_at| synced_at > at) {
+        return Ok(false);
+    }
+    db::table(SYNCED)
+        .filter(col("id").eq(id))
+        .update(values! { synced_at: at })
+        .await?;
+    Ok(true)
+}
+
 /// The model's text column named `column`, for code that only knows `M: Model`.
 pub(crate) fn text_column<M: Model>(model: &M, column: &str) -> Option<String> {
     let field = M::META.columns.iter().find(|field| field.name == column)?;
@@ -293,28 +323,57 @@ async fn sync<U: HasWorkOSId>(profile: Profile) -> laravel::Result<U> {
     }
 }
 
-/// The user a profile is: by WorkOS id, else by a verified email address. A WorkOS user never
-/// gets an account linked to another WorkOS user by email, which an old address left on the
-/// account would otherwise allow; a directory's user, who has no WorkOS id, finds any account
-/// with their address.
+/// The user a profile is: by WorkOS id, else by a verified email address, of an account whose own
+/// address is verified too, or whoever registered the address first, never verifying it, would
+/// share the account with its owner. A WorkOS user never gets an account linked to another WorkOS
+/// user by email, which an old address left on the account would otherwise allow; a directory's
+/// user, who has no WorkOS id, finds one linked or not.
 async fn find_for<U: HasWorkOSId>(profile: &Profile) -> laravel::Result<Option<U>> {
-    if !has_column::<U>("email") || !profile.email_verified {
-        return match &profile.id {
-            Some(id) => U::find_by_workos_id(id).await,
-            None => Ok(None),
-        };
-    }
-    let Some(id) = &profile.id else {
-        return find_where::<U>("email", profile.email.clone()).await;
-    };
-    if let Some(user) = U::find_by_workos_id(id).await? {
+    if let Some(id) = &profile.id
+        && let Some(user) = U::find_by_workos_id(id).await?
+    {
         return Ok(Some(user));
     }
-    let mut query = db::table(U::META.table).filter(col("email").eq(profile.email.clone()));
-    if has_column::<U>("workos_id") {
-        query = query.filter(col("workos_id").is_null());
+    if !profile.email_verified {
+        return Ok(None);
     }
-    query.first::<U>().await
+    Ok(accounts_with::<U>(&profile.email)
+        .await?
+        .into_iter()
+        .find(|user| email_verified(user) && (profile.id.is_none() || user.workos_id().is_none())))
+}
+
+/// The accounts whose address is `email`, a lowercase one. The database finds them, and they're
+/// compared here too, as a collation that ignores accents, MySQL's default, finds
+/// `dana@acme.example` for `dana@acmé.example`, someone else's address.
+pub(crate) async fn accounts_with<U: Model>(email: &str) -> laravel::Result<Vec<U>> {
+    if !has_column::<U>("email") {
+        return Ok(Vec::new());
+    }
+    let accounts = db::table(U::META.table)
+        .filter(col("email").eq(email.to_owned()))
+        .get::<U>()
+        .await?;
+    Ok(accounts
+        .into_iter()
+        .filter(|user| {
+            text_column(user, "email").is_some_and(|found| found.to_lowercase() == email)
+        })
+        .collect())
+}
+
+/// Whether the account's `email_verified_at` is set; never, for a model without one.
+pub(crate) fn email_verified<U: Model>(user: &U) -> bool {
+    U::META
+        .columns
+        .iter()
+        .find(|field| field.name == "email_verified_at")
+        .is_some_and(|field| {
+            !matches!(
+                (field.value)(user),
+                Value::Timestamp(None) | Value::DateTime(None)
+            )
+        })
 }
 
 /// The profile's columns that the model has.
@@ -337,20 +396,17 @@ fn values_of<U: Model>(profile: &Profile, existing: Option<&U>) -> Values {
             values = values.set(column, value);
         }
     }
-    let unverified = existing.is_none_or(|user| {
-        U::META
-            .columns
-            .iter()
-            .find(|field| field.name == "email_verified_at")
-            .is_some_and(|field| {
-                matches!(
-                    (field.value)(user),
-                    Value::Timestamp(None) | Value::DateTime(None)
-                )
-            })
-    });
-    if profile.email_verified && unverified && has_column::<U>("email_verified_at") {
-        values = values.set("email_verified_at", now);
+    if has_column::<U>("email_verified_at") {
+        if profile.email_verified && !existing.is_some_and(email_verified) {
+            values = values.set("email_verified_at", now);
+        }
+        // An address WorkOS hasn't verified doesn't keep the verification of the one it replaces.
+        let changed = existing.is_some_and(|user| {
+            text_column(user, "email").is_none_or(|email| email.to_lowercase() != profile.email)
+        });
+        if !profile.email_verified && changed {
+            values = values.set("email_verified_at", None::<Timestamp>);
+        }
     }
     if let Some(stamp) = &U::META.updated_at {
         values = values.set(stamp.name, now);

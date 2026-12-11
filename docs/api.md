@@ -11,11 +11,11 @@ traits and the common types. Methods return `laravel::Result`; a failure carries
 | `WorkOSServiceProvider<U>` | `::<User>::new()` | Registers the configuration, the routes, `ValidateSessionWithWorkOS` on `web`, the migrations, `ProcessWebhook`, and `workos:prune` daily on one runner |
 | | `.group_role(group, role)` | With `organizations`: a Directory Sync group's name, and the laravel-organization role its members get; the first mapping that names a group of theirs decides, else `member`. A role that isn't configured, or `owner`, stops the application from booting |
 | | `.choose_owner_using(\|organization, members\| async { .. })` | With `organizations`: who owns a WorkOS organization's `Organization`, each time it needs an owner: made or brought back (`members`: the person joining), or its owner leaving (`members`: the ones who stay). `organization` is the `workos::Organization`, `members` laravel-organization's `Member`s; return a user's key, a member or not, or `None` for the package's choice. A key with no user is `Error::InvalidConfig` |
-| | `.delete_deprovisioned_users()` | Delete a deprovisioned user Directory Sync made; off by default |
+| | `.delete_deprovisioned_users()` | Delete a deprovisioned user Directory Sync made, unless they own or belong to another organization; off by default |
 | `HasWorkOSId` | `impl HasWorkOSId for User {}` | The user as WorkOS knows them; its key is a `UserKey`. With `organizations`, also laravel-organization's `HasOrganizations` |
 | | `.workos_id() -> Option<String>` | The `workos_id` column |
 | | `User::find_by_workos_id(id) -> Option<User>` | By that column |
-| | `User::sync_from_workos(&Profile) -> User` | Find by `workos_id`, else by a verified email (linking it), else create; then write `workos_id`, `email`, `name`, `first_name`, `last_name`, `avatar` and `email_verified_at`, the ones the model has. Writes the table directly, so no model events; override it for them. A required column it can't fill is `Error::UserModel` |
+| | `User::sync_from_workos(&Profile) -> User` | Find by `workos_id`, else by a verified email of an account whose own `email_verified_at` is set, compared exactly but for case (linking it), else create; then write `workos_id`, `email`, `name`, `first_name`, `last_name`, `avatar` and `email_verified_at`, the ones the model has. Writes the table directly, so no model events; override it for them. A required column it can't fill is `Error::UserModel` |
 | `Profile` | `id, email, email_verified, first_name, last_name, avatar`; `.name()` | A person as WorkOS describes them; `id` is `None` for a directory's user who hasn't signed in |
 | `UserKey` | `u64`, `i64`; `.to_i64()`, `from_i64(key)` | A user model's key, which the package keeps as an `i64` |
 | `WorkOSConfig` | section | `api_key`, `client_id`, `redirect_url`, `webhook_secret`, `cookie_password`, `webhook_tolerance`, `prune_after_days`; `Debug` redacts the secrets |
@@ -26,7 +26,7 @@ traits and the common types. Methods return `laravel::Result`; a failure carries
 
 | Route | Handler | Does |
 | --- | --- | --- |
-| `GET /login` (guests) | `login` | Redirects to AuthKit with a new state and PKCE challenge, kept in the session. `?organization=`, `?connection=`, `?domain=`, `?email=` choose SSO. Marked `#[laravel::auth::page(login)]` |
+| `GET /login` (guests) | `login` | Redirects to AuthKit with a new state and PKCE challenge, kept in the session. Reads nothing from the query string, so a link can't choose the SSO. Marked `#[laravel::auth::page(login)]` |
 | `GET /register` (guests) | `register` | AuthKit's sign-up screen (`screen_hint=sign-up`) |
 | `GET /authenticate` | `authenticate::<U>` | Checks the state in constant time, exchanges the code with the verifier, the user's IP and user agent, checks the access token against the JWKS, syncs the user and, with `organizations`, their membership, logs them in, stores the session, redirects to the intended page, else `/` |
 | `POST /logout` | `logout::<U>` | Revokes the WorkOS session, logs out, redirects to WorkOS's logout URL with `return_to` the home page |
@@ -38,8 +38,8 @@ Redirects out of the application answer an Inertia visit with `409` and `X-Inert
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `SignIn` | extractor | A sign-in through AuthKit, with the query's hints |
-| | `.organization(id)`, `.connection(id)`, `.domain(domain)`, `.email(address)`, `.sign_up()` | Choose SSO, fill the email, or open sign-up; `.email` also hints its domain |
+| `SignIn` | extractor | A sign-in through AuthKit |
+| | `.organization(id)`, `.connection(id)`, `.domain(domain)`, `.email(address)`, `.sign_up()` | Choose SSO, fill the email, or open sign-up; `.email` also hints its domain. Choose SSO in a `POST` handler, which the CSRF check guards |
 | | `.redirect() -> Redirect` | Keep the state and verifier in the session and redirect; fails without a session (`web` routes only) |
 | `ValidateSessionWithWorkOS` | middleware, in `web` | For a request whose session has a WorkOS session: check the access token against the JWKS, refresh it once expired by the application's clock, keep the new tokens; on a session that ended (a refused refresh, a revoked or missing row, tokens that don't verify or unseal) invalidate the framework session. WorkOS unreachable, for a refresh or for its JWKS, is a `502`, not a sign-out |
 | `WorkOSSession` | extractor | `session_id`, `user` (`workos::User`), `organization_id`, `role`, `permissions`, `impersonator`; a guest gets `Authenticated`'s answer |
@@ -65,8 +65,8 @@ never given by a slug.
 
 | Event | Does |
 | --- | --- |
-| `dsync.user.created`, `dsync.user.updated` (active) | Provision: `sync_from_workos` by email; with `organizations`, join the directory's organization with the groups' role. An existing account with the email is linked only when the email is on one of the organization's verified domains (`verified` or `legacy_verified`, the whole domain, any case), or the organization's directory linked it before; otherwise it's left alone with a warning, and `user_id` is `None` |
-| `dsync.user.updated` (suspended, inactive), `dsync.user.deleted` | Deprovision: leave the organization; delete the user only with `delete_deprovisioned_users()` when the directory made them |
+| `dsync.user.created`, `dsync.user.updated` (active) | Provision: `sync_from_workos` by email; with `organizations`, join the directory's organization with the groups' role. Only when the email is on one of the organization's verified domains (`verified` or `legacy_verified`, the whole domain, any case), or the organization's directory linked the account before; and an existing account only when its own `email_verified_at` is set. Otherwise skipped with a warning, and `user_id` is `None` |
+| `dsync.user.updated` (suspended, inactive), `dsync.user.deleted` | Deprovision: leave the organization; delete the user only with `delete_deprovisioned_users()`, when the directory made them and they own and belong to no other organization |
 | `dsync.group.user_added`, `dsync.group.user_removed` | Membership of the group as of the event's time; the role again |
 | `dsync.group.updated`, `dsync.group.deleted` | The group's name, or nobody in it; its members' roles again |
 | `dsync.deleted` | Deprovision every user of the directory |
@@ -78,7 +78,7 @@ Rows: `workos_directory_users` (keyed by the directory user's id, newest `update
 
 | Item | Fields | From |
 | --- | --- | --- |
-| `UserCreated`, `UserUpdated`, `UserDeleted` | `event_id`, `user: workos::User`, `user_id` | `user.*`; `updated` updates the local user, `deleted` ends their sessions |
+| `UserCreated`, `UserUpdated`, `UserDeleted` | `event_id`, `user: workos::User`, `user_id` | `user.*`; `updated` updates the local user unless newer data is applied, `deleted` ends their sessions |
 | `MembershipCreated`, `MembershipUpdated`, `MembershipDeleted` | `event_id`, `membership`, `user_id` | `organization_membership.*` |
 | `DirectoryUserCreated`, `DirectoryUserUpdated`, `DirectoryUserDeleted` | `event_id`, `directory_user`, `user_id` | `dsync.user.*` |
 | `DirectoryGroupCreated`, `DirectoryGroupUpdated`, `DirectoryGroupDeleted` | `event_id`, `group` | `dsync.group.*` |
@@ -97,17 +97,19 @@ for a listener that must act once to remember. Every event derives `Event` and
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `admin_portal(organization) -> AdminPortal` | a WorkOS id, or with `organizations` `&Organization` | Start a link |
+| `admin_portal(&workos) -> AdminPortal` | the signed-in `WorkOSSession` | Start a link for the session's own organization; awaiting it is `Error::NotAdmin` unless the session's WorkOS role is `admin` |
 | `AdminPortal` | `.sso()`, `.directory_sync()`, `.domain_verification()`, `.audit_logs()`, `.log_streams()`, `.certificate_renewal()` | What it's for |
 | `PortalLink` | `.return_url(url)`, `.success_url(url)`; await for `String` | Paths are made absolute on `APP_URL`; a link lasts five minutes |
-| `PortalOrganization` | `WorkOS(id)`, `Local { id, name }` | What `admin_portal` takes |
+
+A link for another organization comes from the SDK, `WorkOS::client()?.admin_portal()`, which
+checks nothing.
 
 ## WorkOS itself
 
 | Item | Signature | Does |
 | --- | --- | --- |
 | `WorkOS` | service (`Inject<WorkOS>`, `WorkOS::current()`) | |
-| | `.client() -> workos::Client` | The SDK's client from the environment, through Laravel's HTTP client; the fake's under `fake()` |
+| | `.client() -> workos::Client` | The SDK's client from the environment, through Laravel's HTTP client; the fake's under `fake()`. It checks nothing about who's asking |
 | | `.config() -> &WorkOSConfig` | Its settings |
 | `workos` | re-export | The `workos` crate |
 
@@ -115,7 +117,7 @@ for a listener that must act once to remember. Every event derives `Event` and
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `fake() -> WorkOSFake` | in an application's context | WorkOS from memory until the handle drops; its own signing key and JWKS; checks PKCE, single-use codes and refresh tokens |
+| `fake() -> WorkOSFake` | in an application's context | WorkOS from memory until the handle drops; its own signing key and JWKS; checks PKCE, single-use codes and refresh tokens. Panics with `APP_ENV=production` |
 | `WorkOSFake` | `.organization(id, name)` | Name an organization for `get_organization` |
 | | `.verified_domain(id, domain)` | Give it a verified domain, on which Directory Sync links existing accounts |
 | | `.sign_in(&app, FakeUser) -> TestResponse` | `/login`, then the callback with a code for the user |
@@ -143,6 +145,7 @@ for a listener that must act once to remember. Every event derives `Event` and
 | `workos_memberships` | `organization_id`, `user_id` (WorkOS ids) | `role`, `active`, `synced_at` |
 | `workos_directory_users` | `id` | `directory_id`, `organization_id`, `user_id`, `email`, `state`, `created_user`, `synced_at` |
 | `workos_directory_group_users` | `group_id`, `directory_user_id` | `directory_id`, `group_name`, `member`, `synced_at` |
+| `workos_users` | `id` (WorkOS user) | `synced_at`, the `updated_at` of the data last applied to their local user |
 
 The migrations are named `0001_01_02_1000xx`, after the framework's and laravel-organization's.
 
@@ -169,7 +172,7 @@ The migrations are named `0001_01_02_1000xx`, after the framework's and laravel-
 | `WorkOS(message)` | 502 | WorkOS refused or couldn't be reached; its status, code, message and request id |
 | `InvalidSignature(reason)` | 400 | A webhook signature that doesn't verify, or too old |
 | `InvalidWebhook(reason)` | 400 | A webhook body that isn't an event |
-| `NotLinked(name)` | 422 | An organization without a WorkOS link, for `admin_portal` |
-| `AccountExists(email)` | 409 | A sign-in whose email an unlinkable account has |
+| `NotAdmin` | 403 | An Admin Portal link for a session that isn't an admin of a WorkOS organization |
+| `AccountExists(email)` | 409 | A sign-in whose email an unlinkable account has: its address isn't verified, here or at WorkOS, or another WorkOS user has it |
 | `UserModel(message)` | 500 | A user model whose required column WorkOS can't fill |
 | `Error::from_sdk(context, &workos::Error) -> Error` | | The SDK's errors as `WorkOS(..)`, without their requests |
