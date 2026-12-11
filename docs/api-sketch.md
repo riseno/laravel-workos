@@ -1,8 +1,10 @@
 # laravel-workos: the API, drafted before the code
 
-The public API of pass 1, written before any of it existed, and kept to since. Everything a
-developer touches is here, with the reason for each choice. Reference tables of what shipped are in
-[`api.md`](api.md).
+The design of pass 1, written before any of it existed. **It is the pre-code design, not the API as
+shipped:** the security review, the dogfood test and the staging run changed it, and "Changed while
+building" at the end says where. Where the two differ, the shipped API is in [`api.md`](api.md) and
+the [README](../README.md), whose examples are compiled. This page keeps the reasoning behind each
+choice: everything a developer touches is here, with the reason for it.
 
 ## The shape of it
 
@@ -282,7 +284,7 @@ and tokens never appear in `Debug`, logs or errors.
   `roles`, `jti`, an `iss` naming the client), and `jobs::complete` fills only Directory Sync's
   events. `tests/live.rs` holds the staging checks, ignored unless asked for.
 
-## Left out of pass 1, on purpose
+## Left out of 0.1.0, on purpose
 
 - The SSO API's own flow (`/sso/authorize` and profiles): AuthKit covers SSO with one callback.
 - Organization switching inside a session, impersonation tools, MFA and custom sign-in UIs

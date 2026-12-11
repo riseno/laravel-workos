@@ -10,7 +10,6 @@ repository = "https://github.com/riseno/laravel-workos"
 homepage = "https://packages.atomesh.io/packages/laravel-workos"
 keywords = ["laravel", "workos", "authkit", "sso", "scim"]
 categories = ["web-programming", "authentication"]
-publish = false
 exclude = [".env*", "*.sqlite*"]
 
 [package.metadata.docs.rs]

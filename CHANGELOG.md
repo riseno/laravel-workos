@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
-The first version: WorkOS for Laravel Rust, on WorkOS's own SDK, the `workos` crate 4.
+The first version: WorkOS for Laravel Rust, on WorkOS's own SDK, the `workos` crate 4. It signs
+people in through AuthKit (passwords, social, magic links and SSO) and keeps their session valid,
+keeps local users, laravel-organization's organizations and Directory Sync in step with WorkOS,
+takes WorkOS's webhooks verified and queued, opens the Admin Portal, and fakes WorkOS for tests.
 
 - AuthKit sign-in: `/login` with a state and PKCE kept in the session, `/register` for AuthKit's
   sign-up, the `/authenticate` callback that checks them, exchanges the code and checks the access
