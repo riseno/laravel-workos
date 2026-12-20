@@ -8,6 +8,7 @@ use laravel::db::{self, col, values};
 use laravel::time::Timestamp;
 use workos::{DirectoryGroup, DirectoryUser, DsyncUserUpdatedData, OrganizationDomainState};
 
+use crate::models::fit;
 use crate::models::user::{accounts_with, email_verified, text_column, updated};
 use crate::service_provider::{Provisioning, Users};
 use crate::{HasWorkOSId, Profile, WorkOS};
@@ -34,7 +35,7 @@ impl<'a> Person<'a> {
             id: &user.id,
             directory_id: &user.directory_id,
             organization_id: &user.organization_id,
-            email: user.email.as_deref(),
+            email: user.email.as_deref().map(fit),
             first_name: user.first_name.as_deref(),
             last_name: user.last_name.as_deref(),
             state: if deleted {
@@ -51,7 +52,7 @@ impl<'a> Person<'a> {
             id: &user.id,
             directory_id: &user.directory_id,
             organization_id: &user.organization_id,
-            email: user.email.as_deref(),
+            email: user.email.as_deref().map(fit),
             first_name: user.first_name.as_deref(),
             last_name: user.last_name.as_deref(),
             state: user.state.as_ref(),
@@ -320,7 +321,7 @@ pub(crate) async fn sync_member(
             group_id: &group.id,
             directory_user_id: &user.id,
             directory_id: &group.directory_id,
-            group_name: &group.name,
+            group_name: fit(&group.name),
             member: member,
             synced_at: at,
         })
@@ -336,7 +337,7 @@ pub(crate) async fn sync_member(
         }
         db::table(GROUPS)
             .filter(col("group_id").eq(&group.id) & col("directory_user_id").eq(&user.id))
-            .update(values! { group_name: &group.name, member: member, synced_at: at })
+            .update(values! { group_name: fit(&group.name), member: member, synced_at: at })
             .await?;
     }
     // The user's own data comes along: provision them if no user event has yet, and give them
@@ -362,6 +363,7 @@ async fn active(directory_user_id: &str) -> laravel::Result<bool> {
 
 /// A group's new name, which changes its members' roles when a mapping names it.
 pub(crate) async fn rename_group(group_id: &str, name: &str) -> laravel::Result<()> {
+    let name = fit(name);
     db::table(GROUPS)
         .filter(col("group_id").eq(group_id))
         .update(values! { group_name: name })

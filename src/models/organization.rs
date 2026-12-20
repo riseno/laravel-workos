@@ -7,7 +7,7 @@ use laravel::time::Timestamp;
 use laravel_organization::{Member, Organization, OrganizationConfig, Role};
 
 use crate::WorkOS;
-use crate::models::directory;
+use crate::models::{directory, fit};
 use crate::service_provider::{Provisioning, Users};
 
 const ORGANIZATIONS: &str = "workos_organizations";
@@ -242,6 +242,7 @@ async fn ensure(workos_id: &str, user_id: i64, role: Role) -> laravel::Result<Or
         return Ok(organization);
     }
     let name = WorkOS::current().await?.organization(workos_id).await?.name;
+    let name = fit(&name);
     let owner = chosen_owner(workos_id, vec![joining(user_id, role)])
         .await?
         .unwrap_or(user_id);
@@ -249,12 +250,12 @@ async fn ensure(workos_id: &str, user_id: i64, role: Role) -> laravel::Result<Or
         let now = laravel::now().timestamp();
         let claimed = db::table(ORGANIZATIONS)
             .insert_or_ignore(
-                values! { workos_id: workos_id, name: &name, created_at: now, updated_at: now },
+                values! { workos_id: workos_id, name: name, created_at: now, updated_at: now },
             )
             .await?;
         if claimed > 0 {
             let organization = create!(Organization {
-                name: &name,
+                name: name,
                 owner_id: owner
             })
             .await?;
@@ -286,6 +287,7 @@ async fn ensure(workos_id: &str, user_id: i64, role: Role) -> laravel::Result<Or
 
 /// Renames the local organization when WorkOS's is renamed.
 pub(crate) async fn renamed(workos_id: &str, name: &str) -> laravel::Result<()> {
+    let name = fit(name);
     db::table(ORGANIZATIONS)
         .filter(col("workos_id").eq(workos_id))
         .update(values! { name: name, updated_at: laravel::now().timestamp() })

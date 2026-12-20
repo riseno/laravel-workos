@@ -50,13 +50,15 @@ public type, route, setting, event and error.
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.3.0, on SQLite, PostgreSQL or MySQL. It isn't on
-crates.io yet:
+Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL.
+laravel-workos 0.2 is for Laravel Rust 0.4; 0.1 is for Laravel Rust 0.3. Laravel Rust 0.4 gives the
+remember-me cookie no expiry date, so a user who signed in with it signs in again once their
+session expires.
 
 ```toml
 [dependencies]
-laravel-workos = { git = "https://github.com/riseno/laravel-workos" }
-# laravel-workos = { git = "https://github.com/riseno/laravel-workos", features = ["organizations"] }
+laravel-workos = "0.2"
+# laravel-workos = { version = "0.2", features = ["organizations"] }
 ```
 
 ## Setup
@@ -240,7 +242,7 @@ requires SSO for its domain gets it from AuthKit's own page too, by the email ty
 ## Organizations
 
 ```toml
-laravel-workos = { git = "https://github.com/riseno/laravel-workos", features = ["organizations"] }
+laravel-workos = { version = "0.2", features = ["organizations"] }
 ```
 
 ```rust,no_run
@@ -508,7 +510,7 @@ application from booting, with what to change.
 
 ## Limits
 
-- 0.1.0, not yet on crates.io. Checked against a WorkOS staging environment on 2026-12-11, as
+- 0.1.0 was checked against a WorkOS staging environment on 2026-12-11, as
   `tests/live.rs` does again when asked: sign-in, sessions, refreshes, sign-out, webhooks,
   organizations and the Admin Portal. Not yet Directory Sync, which that environment didn't have,
   so its events are still read as WorkOS's documentation shows them.

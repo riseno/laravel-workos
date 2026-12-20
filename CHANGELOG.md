@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0
+
+Support for Laravel Rust 0.4.0 (and laravel-organization 0.3 for the `organizations` feature).
+0.1 is for Laravel Rust 0.3. No public API changed.
+
+### Changed
+
+- Needs `laravel-rust`, `laravel-rust-core` and `laravel-rust-http` `=0.4.0`. The package still
+  reaches four doc-hidden items that `laravel` has no equivalent of: `container::built` (a
+  synchronous service lookup, for `fake()`), `clock::system_now` (`laravel::now()` panics outside
+  the application, where the fake's own unit tests run), `model::__delete` (a delete that runs the
+  model's hooks, for any `U: Model`) and `auth::unauthenticated` (the guest's redirect).
+- Laravel Rust 0.4.0 gives the remember-me cookie no expiry date, so users who signed in with it
+  sign in again once their sessions expire.
+
+### Fixed
+
+- An organization's, a directory user's email's or a directory group's name of more than 255
+  characters is cut to 255 before it is stored, as MySQL's `INSERT IGNORE` cut it already and
+  PostgreSQL refused it. The ids that key the tables are WorkOS's, from signed payloads, and
+  need no check.
+
 ## 0.1.0
 
 The first version: WorkOS for Laravel Rust, on WorkOS's own SDK, the `workos` crate 4. It signs

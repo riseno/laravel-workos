@@ -382,6 +382,29 @@ async fn organization_webhooks_rename_and_trash_the_local_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_past_255_characters_is_kept_cut_on_every_database() {
+    let cluster = cluster(1).await;
+    let long = "é".repeat(300);
+    let workos = cluster.fake(0).await.organization("org_01", &long);
+    workos
+        .sign_in(
+            cluster.app(),
+            FakeUser::new("user_dana").organization("org_01", "admin"),
+        )
+        .await;
+    assert_eq!(organization(&cluster, "org_01").await.name, "é".repeat(255));
+
+    let renamed =
+        json!({ "object": "organization", "id": "org_01", "name": "ü".repeat(300), "domains": [] });
+    workos
+        .webhook("organization.updated", renamed)
+        .send(cluster.app())
+        .await
+        .assert_ok();
+    assert_eq!(organization(&cluster, "org_01").await.name, "ü".repeat(255));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn directory_groups_give_roles_by_the_providers_mapping() {
     let cluster = cluster(1).await;
     let organization_id =
