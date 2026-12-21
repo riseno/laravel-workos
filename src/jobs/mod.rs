@@ -161,6 +161,44 @@ async fn membership_changed(
     local_user(workos_user_id).await
 }
 
+/// An `authentication_factor.*` event as its typed event.
+async fn factor(event: &EventSchema, event_id: String) -> laravel::Result<()> {
+    let factor: workos::AuthenticationFactor = data(event)?;
+    let user_id = match &factor.user_id {
+        Some(id) => local_user(id).await?,
+        None => None,
+    };
+    match event.event.as_str() {
+        "authentication_factor.created" => {
+            AuthenticationFactorCreated {
+                event_id,
+                factor,
+                user_id,
+            }
+            .dispatch()
+            .await
+        }
+        "authentication_factor.deleted" => {
+            AuthenticationFactorDeleted {
+                event_id,
+                factor,
+                user_id,
+            }
+            .dispatch()
+            .await
+        }
+        _ => {
+            AuthenticationFactorVerified {
+                event_id,
+                factor,
+                user_id,
+            }
+            .dispatch()
+            .await
+        }
+    }
+}
+
 async fn process(event: EventSchema) -> laravel::Result<()> {
     let event_id = event.id.clone();
     match event.event.as_str() {
@@ -337,44 +375,10 @@ async fn process(event: EventSchema) -> laravel::Result<()> {
             directory::delete_directory(&directory.id, directory::timestamp(&event.created_at))
                 .await?;
         }
+        // Boxed: `process`'s future is already large, and the test threads' stacks small.
         "authentication_factor.created"
         | "authentication_factor.deleted"
-        | "authentication_factor.verified" => {
-            let factor: workos::AuthenticationFactor = data(&event)?;
-            let user_id = match &factor.user_id {
-                Some(id) => local_user(id).await?,
-                None => None,
-            };
-            match event.event.as_str() {
-                "authentication_factor.created" => {
-                    AuthenticationFactorCreated {
-                        event_id,
-                        factor,
-                        user_id,
-                    }
-                    .dispatch()
-                    .await?;
-                }
-                "authentication_factor.deleted" => {
-                    AuthenticationFactorDeleted {
-                        event_id,
-                        factor,
-                        user_id,
-                    }
-                    .dispatch()
-                    .await?;
-                }
-                _ => {
-                    AuthenticationFactorVerified {
-                        event_id,
-                        factor,
-                        user_id,
-                    }
-                    .dispatch()
-                    .await?;
-                }
-            }
-        }
+        | "authentication_factor.verified" => Box::pin(factor(&event, event_id)).await?,
         "session.created" => {
             let session: workos::SessionCreatedData = data(&event)?;
             let user_id = local_user(&session.user_id).await?;
