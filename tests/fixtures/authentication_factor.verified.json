@@ -1,0 +1,22 @@
+{
+  "object": "event",
+  "event": "authentication_factor.verified",
+  "id": "event_01HZ4ZEVRYM8TFY9KDQX3YD5HN",
+  "data": {
+    "object": "authentication_factor",
+    "id": "auth_factor_01FVYZ5QM8N98T9ME5BCB2BBMJ",
+    "type": "totp",
+    "user_id": "user_01FVYZ5QM8N98T9ME5BCB2BBMJ",
+    "totp": {
+      "issuer": "Foo Corp",
+      "user": "alan.turing@example.com"
+    },
+    "last_verified_at": "2024-03-19T21:56:25.080Z",
+    "created_at": "2024-03-19T21:56:25.080Z",
+    "updated_at": "2024-03-19T21:56:25.080Z"
+  },
+  "created_at": "2024-03-19T21:56:25.080Z",
+  "context": {
+    "client_id": "client_123456789"
+  }
+}

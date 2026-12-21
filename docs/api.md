@@ -88,6 +88,7 @@ Rows: `workos_directory_users` (keyed by the directory user's id, newest `update
 | `DirectoryGroupCreated`, `DirectoryGroupUpdated`, `DirectoryGroupDeleted` | `event_id`, `group` | `dsync.group.*` |
 | `DirectoryUserAddedToGroup`, `DirectoryUserRemovedFromGroup` | `event_id`, `directory_user`, `group`, `user_id` | `dsync.group.user_added`, `user_removed` |
 | `SessionCreated`, `SessionRevoked` | `event_id`, `session`, `user_id` | `session.*`; `revoked` ends the local session |
+| `AuthenticationFactorCreated`, `AuthenticationFactorDeleted`, `AuthenticationFactorVerified` | `event_id`, `factor: workos::AuthenticationFactor`, `user_id` | `authentication_factor.*` |
 | `WebhookReceived` | `event: workos::EventSchema` | Every event |
 | `ProcessWebhook` | job `{ id }`, 5 tries, backoff 10 s, 1 min, 5 min, 30 min | Marks the event processed in the transaction that processes it; listeners run after it commits. A listener that fails marks it unprocessed again, so the retry processes it and runs its listeners again: at least once |
 

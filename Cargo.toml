@@ -1,6 +1,6 @@
 [package]
 name = "laravel-workos"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.99"
 description = "WorkOS for Laravel Rust: AuthKit sign-in and sessions, SSO, Directory Sync, verified and queued webhooks, the Admin Portal, a fake for tests, and laravel-organization's organizations kept in sync."
@@ -33,7 +33,7 @@ laravel-http = { package = "laravel-rust-http", version = "=0.4.0", default-feat
 # WorkOS's own SDK: AuthKit URLs and PKCE, the code exchange, sealed sessions verified against the
 # environment's JWKS, refresh, sign-out, webhook signatures and the Admin Portal. Its requests go
 # through the framework's HTTP client (`services::Transport`), so it needs no reqwest of its own.
-workos = { version = "4", default-features = false }
+workos = { version = "4.1",default-features = false }
 laravel-organization = { version = "0.3", optional = true }
 # The rest are already in the tree through laravel-rust and workos. `aws-lc-rs` signs the fake's
 # access tokens, `async-trait` implements the SDK's `HttpTransport`, `serde_path_to_error` names

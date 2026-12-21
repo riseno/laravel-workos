@@ -11,6 +11,7 @@ use laravel::queue;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_workos::{
+    AuthenticationFactorCreated, AuthenticationFactorDeleted, AuthenticationFactorVerified,
     DirectoryGroupCreated, DirectoryGroupDeleted, DirectoryGroupUpdated, DirectoryUserAddedToGroup,
     DirectoryUserCreated, DirectoryUserDeleted, DirectoryUserRemovedFromGroup,
     DirectoryUserUpdated, FakeDirectory, FakeDirectoryUser, FakeGroup, FakeMembership, FakeSession,
@@ -500,6 +501,24 @@ async fn the_fake_builds_the_data_of_every_event_the_package_handles() {
         FakeSession::new("session_01", "user_01").into(),
     )
     .await;
+    for (event, fixture) in [
+        (
+            "authentication_factor.created",
+            include_str!("fixtures/authentication_factor.created.json"),
+        ),
+        (
+            "authentication_factor.deleted",
+            include_str!("fixtures/authentication_factor.deleted.json"),
+        ),
+        (
+            "authentication_factor.verified",
+            include_str!("fixtures/authentication_factor.verified.json"),
+        ),
+    ] {
+        let mut payload: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        payload["data"]["user_id"] = json!("user_01");
+        send(event, payload["data"].take()).await;
+    }
     #[cfg(feature = "organizations")]
     for event in ["organization.updated", "organization.deleted"] {
         send(
@@ -525,6 +544,11 @@ async fn the_fake_builds_the_data_of_every_event_the_package_handles() {
     events.assert_dispatched::<DirectoryUserRemovedFromGroup>();
     events.assert_dispatched::<SessionCreated>();
     events.assert_dispatched::<SessionRevoked>();
+    events.assert_dispatched::<AuthenticationFactorCreated>();
+    events.assert_dispatched::<AuthenticationFactorDeleted>();
+    events.assert_dispatched_where::<AuthenticationFactorVerified>(|event| {
+        event.factor.id == "auth_factor_01FVYZ5QM8N98T9ME5BCB2BBMJ" && event.user_id.is_some()
+    });
     events.assert_dispatched_where::<WebhookReceived>(|received| {
         received.event.event == "dsync.deleted"
     });

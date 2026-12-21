@@ -6,3 +6,7 @@ membership its `directory_managed`, a session its `auth_method`, `status`, `expi
 the docs' examples, which leave out fields the `workos` crate's generated types require (`object`,
 `raw_attributes`), and which the package fills before reading them, as no live directory has sent
 one yet.
+
+The `authentication_factor.*` fixtures (2026-12-21) are shaped by the `workos` crate 4.1's
+`AuthenticationFactor` model, the TOTP example of the MFA reference, and the envelope of the
+others: the events page didn't print an example of its own.

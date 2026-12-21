@@ -61,6 +61,13 @@ laravel-workos = "0.2"
 # laravel-workos = { version = "0.2", features = ["organizations"] }
 ```
 
+Containers need the `ca-certificates` package (or `SSL_CERT_FILE` set): the `workos` crate 4.0.1 and
+later, and the framework's HTTP client that carries the package's requests, verify TLS against the
+operating system's trust store, not a bundled copy. On a Debian or Ubuntu image,
+`apt-get install -y ca-certificates`. The package's own requests don't panic without it, as the
+SDK's `Client::new` does with its own transport: the framework's client is built on the first
+request, and a request it can't build one for fails with "the HTTP client couldn't be created".
+
 ## Setup
 
 Register the provider with your user type, and mark the package's login page:
@@ -373,6 +380,7 @@ pub async fn welcome(event: Event<laravel_workos::UserCreated>) -> laravel::Resu
   `MembershipUpdated`, `MembershipDeleted`, `DirectoryUserCreated`, `DirectoryUserUpdated`,
   `DirectoryUserDeleted`, `DirectoryGroupCreated`, `DirectoryGroupUpdated`, `DirectoryGroupDeleted`,
   `DirectoryUserAddedToGroup`, `DirectoryUserRemovedFromGroup`, `SessionCreated`, `SessionRevoked`,
+  `AuthenticationFactorCreated`, `AuthenticationFactorDeleted`, `AuthenticationFactorVerified`,
   each with the event id, the SDK's typed data and the local `user_id`; and `WebhookReceived`,
   every event as the SDK's `EventSchema`, for the ones without a type.
 - Listeners run at least once, as with Laravel's webhook packages: when one fails, the job fails,

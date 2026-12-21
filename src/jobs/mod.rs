@@ -7,6 +7,7 @@ use serde_json::Value;
 use workos::EventSchema;
 
 use crate::events::{
+    AuthenticationFactorCreated, AuthenticationFactorDeleted, AuthenticationFactorVerified,
     DirectoryGroupCreated, DirectoryGroupDeleted, DirectoryGroupUpdated, DirectoryUserAddedToGroup,
     DirectoryUserCreated, DirectoryUserDeleted, DirectoryUserRemovedFromGroup,
     DirectoryUserUpdated, MembershipCreated, MembershipDeleted, MembershipUpdated, SessionCreated,
@@ -336,6 +337,44 @@ async fn process(event: EventSchema) -> laravel::Result<()> {
             directory::delete_directory(&directory.id, directory::timestamp(&event.created_at))
                 .await?;
         }
+        "authentication_factor.created"
+        | "authentication_factor.deleted"
+        | "authentication_factor.verified" => {
+            let factor: workos::AuthenticationFactor = data(&event)?;
+            let user_id = match &factor.user_id {
+                Some(id) => local_user(id).await?,
+                None => None,
+            };
+            match event.event.as_str() {
+                "authentication_factor.created" => {
+                    AuthenticationFactorCreated {
+                        event_id,
+                        factor,
+                        user_id,
+                    }
+                    .dispatch()
+                    .await?;
+                }
+                "authentication_factor.deleted" => {
+                    AuthenticationFactorDeleted {
+                        event_id,
+                        factor,
+                        user_id,
+                    }
+                    .dispatch()
+                    .await?;
+                }
+                _ => {
+                    AuthenticationFactorVerified {
+                        event_id,
+                        factor,
+                        user_id,
+                    }
+                    .dispatch()
+                    .await?;
+                }
+            }
+        }
         "session.created" => {
             let session: workos::SessionCreatedData = data(&event)?;
             let user_id = local_user(&session.user_id).await?;
@@ -418,6 +457,17 @@ mod tests {
         data::<workos::DsyncDeletedData>(&deleted).unwrap();
         let created = event(include_str!("../../tests/fixtures/session.created.json"));
         data::<workos::SessionCreatedData>(&created).unwrap();
+        for fixture in [
+            include_str!("../../tests/fixtures/authentication_factor.created.json"),
+            include_str!("../../tests/fixtures/authentication_factor.deleted.json"),
+            include_str!("../../tests/fixtures/authentication_factor.verified.json"),
+        ] {
+            let factor = data::<workos::AuthenticationFactor>(&event(fixture)).unwrap();
+            assert_eq!(
+                factor.user_id.as_deref(),
+                Some("user_01FVYZ5QM8N98T9ME5BCB2BBMJ")
+            );
+        }
         let revoked = event(include_str!("../../tests/fixtures/session.revoked.json"));
         assert_eq!(
             data::<workos::SessionRevokedData>(&revoked).unwrap().id,

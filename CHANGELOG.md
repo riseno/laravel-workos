@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.1
+
+Released on 2026-12-21.
+
+Moves to the `workos` crate 4.1, and adds the events its 4.1 reads. No public API changed
+incompatibly.
+
+### Added
+
+- `AuthenticationFactorCreated`, `AuthenticationFactorDeleted` and `AuthenticationFactorVerified`,
+  from WorkOS's `authentication_factor.*` webhooks, each with the event id, the SDK's
+  `AuthenticationFactor` (with 4.1's `last_verified_at`) and the local `user_id`.
+
+### Changed
+
+- Needs `workos` 4.1 (4.1.0 adds Keycloak and Authentik SSO connection types, Authentik SCIM
+  directories, MFA `last_verified_at` and the `authentication_factor.*` events). It changes the
+  types of `IssuerTrust.type` and `ConnectedAccount.state_reason`, which the package doesn't use.
+  `workos::` types returned by `WorkOS::client()` are 4.1's: a match over `ConnectionType` or
+  `DirectoryType` in your own code needs the new variants.
+- Since `workos` 4.0.1 the SDK checks TLS against the operating system's trust store, so a
+  container image needs `ca-certificates` (the Installation section says so). The package's
+  requests go through the framework's client and don't hit the SDK's panic, so it adds no boot
+  check.
+
 ## 0.2.0
 
 Support for Laravel Rust 0.4.0 (and laravel-organization 0.3 for the `organizations` feature).

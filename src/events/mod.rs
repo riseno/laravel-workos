@@ -332,6 +332,66 @@ pub struct SessionRevoked {
     pub user_id: Option<i64>,
 }
 
+/// Someone enrolled a multi-factor authentication factor (`authentication_factor.created`).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+///
+/// #[listener]
+/// pub async fn factor_enrolled(event: Event<laravel_workos::AuthenticationFactorCreated>) {
+///     tracing::info!(factor = event.factor.id, "factor_enrolled");
+/// }
+/// ```
+#[derive(Debug, Clone, Event, Queueable, Serialize, Deserialize)]
+pub struct AuthenticationFactorCreated {
+    /// WorkOS's id for the event, `event_...`.
+    pub event_id: String,
+    /// The multi-factor authentication factor.
+    pub factor: workos::AuthenticationFactor,
+    /// The local user's key, when the person has one.
+    pub user_id: Option<i64>,
+}
+
+/// A multi-factor authentication factor was removed (`authentication_factor.deleted`).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+///
+/// #[listener]
+/// pub async fn factor_removed(event: Event<laravel_workos::AuthenticationFactorDeleted>) {
+///     tracing::info!(factor = event.factor.id, "factor_removed");
+/// }
+/// ```
+#[derive(Debug, Clone, Event, Queueable, Serialize, Deserialize)]
+pub struct AuthenticationFactorDeleted {
+    /// WorkOS's id for the event, `event_...`.
+    pub event_id: String,
+    /// The multi-factor authentication factor.
+    pub factor: workos::AuthenticationFactor,
+    /// The local user's key, when the person has one.
+    pub user_id: Option<i64>,
+}
+
+/// Someone passed a multi-factor challenge with a factor (`authentication_factor.verified`); the factor's `last_verified_at` is the time.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+///
+/// #[listener]
+/// pub async fn factor_verified(event: Event<laravel_workos::AuthenticationFactorVerified>) {
+///     tracing::info!(factor = event.factor.id, "factor_verified");
+/// }
+/// ```
+#[derive(Debug, Clone, Event, Queueable, Serialize, Deserialize)]
+pub struct AuthenticationFactorVerified {
+    /// WorkOS's id for the event, `event_...`.
+    pub event_id: String,
+    /// The multi-factor authentication factor.
+    pub factor: workos::AuthenticationFactor,
+    /// The local user's key, when the person has one.
+    pub user_id: Option<i64>,
+}
+
 /// Every verified webhook, whatever its event, as the SDK's `EventSchema`: the way to handle the
 /// events the package has no type for, such as `organization.updated` or `connection.activated`.
 ///

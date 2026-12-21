@@ -14,6 +14,7 @@ mod services;
 pub use crate::config::WorkOSConfig;
 pub use crate::error::Error;
 pub use crate::events::{
+    AuthenticationFactorCreated, AuthenticationFactorDeleted, AuthenticationFactorVerified,
     DirectoryGroupCreated, DirectoryGroupDeleted, DirectoryGroupUpdated, DirectoryUserAddedToGroup,
     DirectoryUserCreated, DirectoryUserDeleted, DirectoryUserRemovedFromGroup,
     DirectoryUserUpdated, MembershipCreated, MembershipDeleted, MembershipUpdated, SessionCreated,
