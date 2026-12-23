@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-23.
+
+Supports Laravel Rust 0.5.0, which it now requires (`laravel-rust-core` and `laravel-rust-http`
+`=0.5.0` too), with laravel-organization 0.5 for the `organizations` feature. 0.2.x stays on
+Laravel Rust 0.4 and laravel-organization 0.3. No public API changed, and nothing else was forced:
+the 0.5.0 breaks don't touch the crate.
+
+### Changed
+
+- Laravel Rust 0.5.0 runs a write outside a transaction again after a dropped connection. The
+  crate's such writes (session upserts, refreshes and deletes, and marking a webhook event
+  processed or failed) set the same values again, so a repeat is harmless; every sync is inside
+  `transaction_with_attempts`, as before.
+
 ## 0.2.1
 
 Released on 2026-12-21.

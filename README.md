@@ -50,15 +50,15 @@ public type, route, setting, event and error.
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL.
-laravel-workos 0.2 is for Laravel Rust 0.4; 0.1 is for Laravel Rust 0.3. Laravel Rust 0.4 gives the
+Requires Rust 1.99 or newer and `laravel-rust` 0.5.0, on SQLite, PostgreSQL or MySQL.
+laravel-workos 0.3 is for Laravel Rust 0.5; 0.2 is for Laravel Rust 0.4 and 0.1 for Laravel Rust 0.3. Laravel Rust 0.4 gives the
 remember-me cookie no expiry date, so a user who signed in with it signs in again once their
 session expires.
 
 ```toml
 [dependencies]
-laravel-workos = "0.2"
-# laravel-workos = { version = "0.2", features = ["organizations"] }
+laravel-workos = "0.3"
+# laravel-workos = { version = "0.3", features = ["organizations"] }
 ```
 
 Containers need the `ca-certificates` package (or `SSL_CERT_FILE` set): the `workos` crate 4.0.1 and
@@ -249,7 +249,7 @@ requires SSO for its domain gets it from AuthKit's own page too, by the email ty
 ## Organizations
 
 ```toml
-laravel-workos = { version = "0.2", features = ["organizations"] }
+laravel-workos = { version = "0.3", features = ["organizations"] }
 ```
 
 ```rust,no_run
