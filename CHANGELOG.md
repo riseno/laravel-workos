@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+Released on 2026-12-27.
+
+Supports Laravel Rust 0.7.0, which it now requires (`laravel-rust-core` and `laravel-rust-http`
+`=0.7.0` too), with laravel-organization 0.6 for the `organizations` feature. 0.3 stays on Laravel
+Rust 0.5. No public API or table changed, and nothing else was forced: the 0.6 and 0.7 breaks don't
+touch the crate.
+
+### Upgrading
+
+Move your app to Laravel Rust 0.7, following its
+[upgrade guide](https://github.com/laravel/rust/blob/v0.7.0/docs/upgrade.md) for 0.6 and 0.7, and
+to laravel-organization 0.6 if you use it.
+
 ## 0.3.0
 
 Released on 2026-12-23.
